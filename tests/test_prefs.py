@@ -70,15 +70,16 @@ def test_the_screen_a_page_reads_is_the_panel_divided_by_the_scale(panel, dpr, c
 
 @pytest.mark.unit
 @pytest.mark.parametrize("dpr,frame,viewport,avail_device", [
-    # The 2048x1280 panel measured on retail Firefox 151, Windows 11,
-    # 2026-10-08. Device pixels: border, UI above a maximized window's content,
-    # popup UI, default popup position. The viewport is the work area (panel
-    # minus a 48 CSS taskbar) minus the UI, divided by the scale: 890 at 125%
-    # is (1220 - 107) / 1.25, the innerHeight retail reported.
-    (1.0, (8, 85, 72, 4), (2048, 1147), (2048, 1232)),
-    (1.25, (9, 107, 90, 4), (1638, 890), (2048, 1220)),
-    (1.5, (11, 127, 106, 4), (1365, 721), (2048, 1208)),
-    (2.0, (13, 169, 139, 4), (1024, 508), (2048, 1184)),
+    # A 2048x1280 panel. Device pixels: border, UI above a maximized window's
+    # content (the density rule's value for the work area: normal at 100%,
+    # 125% and 150%, compact at 200% where availHeight is 592 CSS), popup UI.
+    # The viewport is the work area (panel minus a 48
+    # CSS taskbar) minus the UI, divided by the scale: 891 at 125% is
+    # (1220 - 106) / 1.25.
+    (1.0, (8, 85, 72), (2048, 1147), (2048, 1232)),
+    (1.25, (9, 106, 89), (1638, 891), (2048, 1220)),
+    (1.5, (11, 127, 106), (1365, 721), (2048, 1208)),
+    (2.0, (13, 146, 140), (1024, 519), (2048, 1184)),
 ])
 def test_the_window_frame_is_declared_in_device_pixels_per_scale(dpr, frame, viewport, avail_device):
     """Known-bad until 38.x: one CSS window for every scale and every window -
@@ -92,8 +93,8 @@ def test_the_window_frame_is_declared_in_device_pixels_per_scale(dpr, frame, vie
     prefs = translate_profile_to_prefs(p, timezone="America/New_York")
     assert (prefs["zoom.stealth.screen.frame_border"],
             prefs["zoom.stealth.screen.maximized_ui"],
-            prefs["zoom.stealth.screen.popup_ui"],
-            prefs["zoom.stealth.screen.popup_position"]) == frame
+            prefs["zoom.stealth.screen.popup_ui"]) == frame
+    assert "zoom.stealth.screen.popup_position" not in prefs  # the engine places an unpositioned popup itself
     assert (prefs["zoom.stealth.screen.avail_device_width"],
             prefs["zoom.stealth.screen.avail_device_height"]) == avail_device
     assert context_geometry(p)["viewport"] == {"width": viewport[0], "height": viewport[1]}
@@ -102,11 +103,13 @@ def test_the_window_frame_is_declared_in_device_pixels_per_scale(dpr, frame, vie
 
 
 @pytest.mark.unit
-def test_a_scale_with_no_measured_frame_is_refused():
-    """The frame is measured at the four persona scales and nowhere else; a
-    frame interpolated for 1.75 would be one no Windows machine draws."""
-    p = generate_profile(seed=7, pin={"screen.dpr": 1.75})
-    with pytest.raises(ValueError, match="no measured window frame"):
+@pytest.mark.parametrize("scale", [1.33, 1.1, 0.75, 2.75, 5.5])
+def test_a_scale_windows_does_not_offer_is_refused(scale):
+    """The frame exists at the twelve scales Windows offers (100..500%) and
+    nowhere else; a frame interpolated for 133% would be one no Windows
+    machine draws."""
+    p = generate_profile(seed=7, pin={"screen.dpr": scale})
+    with pytest.raises(ValueError, match="Windows does not offer"):
         translate_profile_to_prefs(p, timezone="America/New_York")
 
 
@@ -704,29 +707,27 @@ def test_the_storage_quota_is_a_value_firefox_can_actually_report():
     that is merely rare - which is the property that let this defect last as
     long as it did in the first place.
     """
-    import json
-    import pathlib
+    from invisible_core import _retail
+    from invisible_core._fpforge import _sampler
 
-    table_path = (pathlib.Path(__file__).resolve().parents[1]
-                  / "src" / "invisible_core" / "_fpforge" / "data"
-                  / "cpt_storage_given_class_tier.json")
-    data = json.loads(table_path.read_text(encoding="utf-8"))
+    # The cap is the retail table's (generated from the captures, R37), given to every cell.
+    cap = _retail.table("storage_quota")
     bad = {}
-    for key, rows in data["table"].items():
+    for key, rows in _sampler._CPT_STORAGE.items():
         for row in rows:
-            if row["value"] != 10240:
+            if row["value"] != cap["quota_mb"]:
                 bad.setdefault(key, []).append(row["value"])
     assert not bad, (
         "these CPT entries hold a quota Firefox cannot report - the cap is "
-        f"10 GiB = 10240 MB: {bad}")
+        f"{cap['quota_mb']} MB: {bad}")
 
     # And the sampled path on top, because a correct table reached through a
     # broken translation is still the wrong number on the wire.
     for seed in (1, 42, 1234, 99999):
         prefs = translate_profile_to_prefs(generate_profile(seed), timezone="America/New_York")
         mb = prefs["zoom.stealth.storage.quota_mb"]
-        assert mb == 10240, seed
-        assert mb * 1024 * 1024 == 10737418240, seed
+        assert mb == cap["quota_mb"], seed
+        assert mb * 1024 * 1024 == cap["quota_bytes"], seed
 
     # Still a field and still pinnable: on a genuinely small disk the real rule
     # is disk/10, and that persona has to remain expressible.

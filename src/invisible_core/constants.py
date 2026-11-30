@@ -25,8 +25,14 @@ import re
 from typing import NamedTuple
 
 from . import environment
+from ._retail import table as _retail_table
 from ._version import CORE_REVISION, __version__ as PKG_VERSION
 from .seal import active_seal, normalize_arch
+from .window_frame import (  # noqa: F401  (re-exported: the frame functions live in window_frame.py)
+    CONTENT_BORDER_CSS, NAVBAR_CSS_COMPACT, NAVBAR_CSS_NORMAL, TABSTRIP_CSS_COMPACT,
+    TABSTRIP_CSS_NORMAL, WINDOWS_SCALES, apd, border, caption, chrome_height_device, dpi_of_scale, popup_client_top,
+    popup_toolbar, popup_ui,
+)
 
 _SEAL = active_seal()
 
@@ -43,26 +49,30 @@ SOURCE_COMMIT: str = _SEAL.source_commit
 
 BINARY_BASENAME: str = f"firefox-{FIREFOX_UPSTREAM_VERSION}-stealth"
 
+# The navigator's identity strings are what a page of retail Firefox for Windows
+# answers, generated from a dated capture (data/retail/navigator.json, see
+# docs/retail-captures.md); the only thing this module adds is the version, which is
+# the sealed engine's, never the capture's.
+_NAVIGATOR = _retail_table("navigator")
+
 # Spoofed User-Agent. Firefox puts only MAJOR.MINOR in the UA (a real 150.0.1
 # build reports "Firefox/150.0"), so the truncation is part of the form.
 UA_VERSION: str = ".".join(FIREFOX_UPSTREAM_VERSION.split(".")[:2])
-USER_AGENT: str = (
-    f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{UA_VERSION}) "
-    f"Gecko/20100101 Firefox/{UA_VERSION}"
-)
+USER_AGENT: str = _NAVIGATOR["user_agent_template"].format(version=UA_VERSION)
 
-# The other two halves of the same claim. They live here, beside the
+# The other halves of the same claim. They live here, beside the
 # User-Agent they have to agree with, because they used to be written out
 # twice: once in prefs._NAVIGATOR_OVERRIDES and once in the sampler's
 # _LOCKED, with nothing tying the two together. USER_AGENT was already
-# centralised; these were not, so they were the pair that could drift.
+# centralised; these were not, so they were the ones that could drift.
 #
 # The drift is not hypothetical. The same shape was found and fixed on
 # 2026-08-09 for max_touch_points, where a stale second copy silently won
 # over the constant that was supposed to own the value, and it was invisible
 # because both copies said 0.
-PLATFORM_OVERRIDE: str = "Win32"
-OSCPU_OVERRIDE: str = "Windows NT 10.0; Win64; x64"
+PLATFORM_OVERRIDE: str = _NAVIGATOR["platform"]
+OSCPU_OVERRIDE: str = _NAVIGATOR["oscpu"]
+APPVERSION_OVERRIDE: str = _NAVIGATOR["app_version"]
 
 # Height of the Windows taskbar in CSS pixels at 100% DPI, i.e. how much
 # shorter screen.availHeight is than screen.height. It lives here, in the
@@ -71,46 +81,106 @@ OSCPU_OVERRIDE: str = "Windows NT 10.0; Win64; x64"
 # nsGlobalWindowOuter.cpp - with nothing tying them together.
 TASKBAR_PX: int = 48
 
+# --- The browser chrome above the page, Firefox 159 -------------------------
+#
+# The window frame (resize border, caption, popup toolbar, the bar above a main
+# window's content) is computed from the integers of its sources in
+# window_frame.py, at any scale. Here: the density rule and the frame per scale.
+#
+# The bar's height is a density attribute set by script, not a media query:
+# browser.js gUIDensity switches the window to "compact" by itself while
+# browser.uidensity has no user value (a fresh profile has none).
+
+#: AUTO_COMPACT_REFERENCE_TABSTRIP_HEIGHT (browser.js gUIDensity).
+AUTO_COMPACT_REFERENCE_TABSTRIP_CSS: int = 36
+#: browser.compactmode.auto.threshold, default "0.05" (firefox.js). The window is
+#: compact when 36 / H > 0.05, i.e. H < 36 / 0.05 = 720 CSS px; H = 720 is normal
+#: (36 / 720 is not greater than 0.05).
+AUTO_COMPACT_THRESHOLD: float = 0.05
+
+
+def ui_density(reference_height_css: float) -> str:
+    """The UI density Firefox 159 picks on its own: "compact" below 720 CSS
+    px of reference height, "normal" from 720 (browser.js gUIDensity)."""
+    if AUTO_COMPACT_REFERENCE_TABSTRIP_CSS / reference_height_css > AUTO_COMPACT_THRESHOLD:
+        return "compact"
+    return "normal"
+
+
+def density_reference_height(avail_height_css: float, chrome_inner_height_css: float,
+                             maximized: bool) -> float:
+    """The height the density rule reads (browser.js _densityReferenceSize):
+    for a maximized window the larger of screen.availHeight and the chrome
+    window's innerHeight, for a restored one the chrome innerHeight."""
+    if maximized:
+        return max(avail_height_css, chrome_inner_height_css)
+    return chrome_inner_height_css
+
+
 class WindowFrame(NamedTuple):
     """The window frame of Windows Firefox at one display scale, in DEVICE
     pixels."""
     #: Windows' invisible resize border, on the left, right and bottom of every
     #: window and on top of a popup. A maximized window sits this far OFF the
-    #: screen on three sides.
+    #: screen on three sides. The same for a restored window.
     border: int
-    #: A maximized window: from the screen top to the content top (tab strip
-    #: plus toolbar, seen from the screen).
-    maximized_ui: int
     #: A popup: from the window top, border included, to the content top.
     popup_ui: int
-    #: Where a popup opened without left/top is put, on both axes.
-    popup_position: int
+    #: A popup: from the window top, border included, to the top of its client
+    #: area, in device px.
+    popup_client_top: int
+    #: Chrome height above the content with the normal density, maximized or
+    #: restored (chrome_height_device). A maximized window's chrome height,
+    #: from the screen top to the content top, is ui_normal or ui_compact
+    #: (declared_maximized_ui).
+    ui_normal: int
+    #: Chrome height above the content with the compact density.
+    ui_compact: int
 
 
-#: The window frame per display scale, measured on retail Firefox 151 on
-#: Windows 11 on 2026-10-08, lending the display scale (the workbench's
-#: scripts/window_geometry/scales.py). Measured, not chosen: a page reads
-#: screenX, outerWidth - availWidth and mozInnerScreenY in one line each, and
-#: retail answers -8, 16 and 85 at 100%, -7, 15 and 85.6 at 125%. In device
-#: pixels the four rows are one rule; every CSS value is the device value
-#: divided by the scale with Gecko's rounding, done by the engine.
-#:
-#: The keys are the DOMAIN: the four scales the screen table gives personas
-#: (cpt_screen_given_class_tier.json). A scale outside it has no measured frame
-#: and is refused, never interpolated (engine rule 2).
+def _frame(scale: float) -> WindowFrame:
+    dpi = dpi_of_scale(scale)
+    return WindowFrame(
+        border=border(dpi), popup_ui=popup_ui(scale), popup_client_top=popup_client_top(dpi),
+        ui_normal=chrome_height_device(scale, "normal"),
+        ui_compact=chrome_height_device(scale, "compact"))
+
+
+#: The display scales the persona pool SAMPLES today
+#: (cpt_screen_given_class_tier.json): a subset of what is accepted, kept until a
+#: sourced frequency exists for the other scales of WINDOWS_SCALES. It limits
+#: what is drawn, never what is accepted.
+FRAME_SCALES: tuple = (1.0, 1.25, 1.5, 2.0)
+
+#: The window frame per display scale, BUILT from the functions of
+#: window_frame.py (border from the Windows non-client metrics at the scale's
+#: dpi, popup frame and main-window bar from the CSS and Gecko's snapping): no
+#: value is typed. The keys are the DOMAIN: the twelve scales Windows offers
+#: (window_frame.WINDOWS_SCALES, from the binaries of the Settings app). A scale
+#: outside it has no frame and is refused, never interpolated (engine rule 2). Retail Firefox 159.0 on Windows 11 measures, in device px at
+#: scales 1 / 1.25 / 1.5 / 2, border 8 / 9 / 11 / 13, popup client top 31 / 38 /
+#: 45 / 58, popup_ui 72 / 89 / 106 / 140 and a bar of 85 / 106 / 127 / (170)
+#: normal and 73 / 91 / 109 / 146 compact (RetailCaptures
+#: captures/WINDOW_GEOMETRY_*.csv; tests/test_window_frame_formulas.py); they
+#: are the tests of the formulas. 170 (scale 2, normal) is not measured: the
+#: GitHub Windows runner offers no 200% screen with availHeight >= 720 CSS
+#: (capture round 7, run 46061552952).
 #:
 #: ⛔ It replaces CHROME_W = 0 and CHROME_H = 85 with window_x = window_y = 0,
 #: from a 2026-08-09 measurement of a window that was not a maximized Windows
 #: Firefox (a 768-pixel-tall screen, no resize border): it described a window
 #: at the screen origin with no side border, which Windows never draws
 #: maximized, and every popup answered the same numbers.
-WINDOW_FRAME_BY_DPR: dict = {
-    1.0: WindowFrame(border=8, maximized_ui=85, popup_ui=72, popup_position=4),
-    1.25: WindowFrame(border=9, maximized_ui=107, popup_ui=90, popup_position=4),
-    1.5: WindowFrame(border=11, maximized_ui=127, popup_ui=106, popup_position=4),
-    2.0: WindowFrame(border=13, maximized_ui=169, popup_ui=139, popup_position=4),
-}
+WINDOW_FRAME_BY_DPR: dict = {scale: _frame(scale) for scale in WINDOWS_SCALES}
 
+
+def declared_maximized_ui(frame: WindowFrame, avail_height_css: float) -> int:
+    """The chrome height of a maximized window, in device px, to declare: the
+    density rule's value for the work area's height. A maximized window's
+    chrome innerHeight is never larger than screen availHeight, so availHeight
+    is the reference."""
+    density = ui_density(density_reference_height(avail_height_css, avail_height_css, True))
+    return frame.ui_compact if density == "compact" else frame.ui_normal
 
 
 def ARCHIVE_NAME(platform_key: str, machine: str) -> str:

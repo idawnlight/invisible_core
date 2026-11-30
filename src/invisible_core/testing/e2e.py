@@ -245,12 +245,27 @@ def command(procs: str, extra: list[str], *,
         # xdist worker's terminal is its stdout, which execnet points at the
         # null device: under `-n` every hang died without a stack. Measured
         # 2026-10-13 on a full run with stderr in the log: a worker killed at
-        # its deadline, no stack. pytest's own faulthandler writes to the
-        # stderr the worker inherits, so this dump reaches the log of the run,
-        # parallel or not. Measured the same day with a test asleep in a named
-        # function under `-n`: this dump named the function, the deadline's
-        # banner never appeared.
-        "-o", "faulthandler_timeout=%d" % _stack_dump_after(deadline_s),
+        # its deadline, no stack. This plugin writes them to the stderr the
+        # worker inherits, as pytest's own faulthandler does, so the dump
+        # reaches the log of the run, parallel or not. Measured the same day
+        # with a test asleep in a named function under `-n`: the dump named the
+        # function, the deadline's banner never appeared.
+        #
+        # ⛔ NOT `-o faulthandler_timeout`, WHICH WAS HERE UNTIL THEN. It arms
+        # faulthandler.dump_traceback_later for every test: a C thread that
+        # copies the frames of every thread WITHOUT the GIL
+        # (_Py_DumpTracebackThreads, "for debug purpose only ... after a
+        # segmentation fault, at fatal error") while the process keeps running
+        # and the other threads keep changing their frames. In a busy
+        # multi-threaded process it dies in dump_frame: two full dumps of a
+        # Windows worker show it, and 32 threads churning frames with a dump
+        # every millisecond end the process with 0xC0000005 in under a quarter
+        # of a second (tests/test_a_gil_free_thread_dump_kills_a_busy_process_
+        # and_the_stack_watchdog_does_not.py). `stack_watchdog` is the same
+        # dump from a Python thread that holds the GIL
+        # (sys._current_frames()), to the same place.
+        "-p", "invisible_core.testing.stack_watchdog",
+        "-o", "stack_watchdog_after=%d" % _stack_dump_after(deadline_s),
         "-p", "no:cacheprovider",
         # -v, not -q, and the reason is a hang we could not name twice.
         # Under -q pytest emits one character per test and the line only

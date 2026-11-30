@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, fields as _dc_fields, replace as _dc_r
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .. import _retail
 from ._sampler import _load as _load_data, sample as _sample_raw
 
 # Top level, not deferred: `_webgl_personas` imports nothing from this package at
@@ -14,6 +15,7 @@ from ._sampler import _load as _load_data, sample as _sample_raw
 from .._webgl_personas import choose_gfx_device as _choose_gfx_device
 from .._webgl_personas import choose_persona as _choose_persona
 from .palette import PALETTE
+from ..window_frame import max_offered_scale, offers_scale
 
 
 @dataclass(frozen=True)
@@ -95,17 +97,25 @@ class ScreenProfile:
     @property
     def frame(self) -> "WindowFrame":
         """The window frame at this scale, in device pixels. Refuses a scale
-        that was never measured: the domain is finite and known (engine rule
-        2), and a frame interpolated between two scales is a frame no Windows
+        Windows does not offer: the domain is finite and known (engine rule 2),
+        and a frame interpolated between two scales is a frame no Windows
         machine draws."""
         try:
-            return WINDOW_FRAME_BY_DPR[self.dpr]
+            frame = WINDOW_FRAME_BY_DPR[self.dpr]
         except KeyError:
             raise ValueError(
-                "no measured window frame for device pixel ratio %r: the "
-                "measured scales are %s (constants.WINDOW_FRAME_BY_DPR)"
+                "Windows does not offer the display scale %r: the scales it "
+                "offers are %s (constants.WINDOW_FRAME_BY_DPR)"
                 % (self.dpr, ", ".join(str(k) for k in WINDOW_FRAME_BY_DPR))
             ) from None
+        if not offers_scale(self.dpr, self.width, self.height):
+            raise ValueError(
+                "Windows does not offer %d%% on a %dx%d screen: it keeps at "
+                "least 800x600 effective pixels, so this screen offers up to "
+                "%d%% (window_frame.max_offered_scale)"
+                % (round(self.dpr * 100), self.width, self.height,
+                   max_offered_scale(self.width, self.height)))
+        return frame
 
     @property
     def avail_device_width(self) -> int:
@@ -120,11 +130,17 @@ class ScreenProfile:
         return self.height - int(self.taskbar_px * self.dpr + 0.5)
 
     @property
+    def css_avail_height(self) -> int:
+        """`screen.availHeight` as a page reads it."""
+        return self._css(self.avail_device_height)
+
+    @property
     def viewport(self) -> tuple:
         """The content area of the maximized window, in CSS pixels: the work
         area's full width, and its height minus the UI above the content."""
         return (self.css_width,
-                self._css(self.avail_device_height - self.frame.maximized_ui))
+                self._css(self.avail_device_height
+                          - declared_maximized_ui(self.frame, self.css_avail_height)))
 
 
 @dataclass(frozen=True)
@@ -644,7 +660,9 @@ SCREEN_REFRESH_HZ = 60
 #: The Windows taskbar, re-exported so a pin can reach it by the same name
 #: as every other declared constant. The value lives in constants.py, which
 #: the sampler imports too - one number, one home.
-from ..constants import TASKBAR_PX, WINDOW_FRAME_BY_DPR, WindowFrame  # noqa: E402,F401
+from ..constants import (  # noqa: E402,F401
+    TASKBAR_PX, WINDOW_FRAME_BY_DPR, WindowFrame, declared_maximized_ui,
+)
 
 #: The five Windows English (United States) voices, in the order the binary
 #: parses them (`name|lang|default|local`). See HardwareProfile.voices for why
@@ -657,13 +675,11 @@ from ..constants import TASKBAR_PX, WINDOW_FRAME_BY_DPR, WindowFrame  # noqa: E4
 #: (dom/media/webspeech/synth/windows/SapiService.cpp), so on Windows no voice
 #: is the default. Until 43.39.0 David was the default and Zira came second,
 #: and a page reads both from `speechSynthesis.getVoices()`.
-VOICES = ",".join([
-    "Microsoft David - English (United States)|en-US|0|1",
-    "Microsoft Mark - English (United States)|en-US|0|1",
-    "Microsoft Zira - English (United States)|en-US|0|1",
-    "Microsoft David Desktop - English (United States)|en-US|0|1",
-    "Microsoft Zira Desktop - English (United States)|en-US|0|1",
-])
+#:
+#: The rows are generated from the retail captures (`data/retail/voices.json`,
+#: R36 of captures/pinned.json) and written nowhere else.
+_EN_VOICES = _retail.table("voices")["voices"]
+VOICES = ",".join(_EN_VOICES)
 
 #: The voices of an English (United States) Windows with the Italian language
 #: added, in the order retail Firefox 151 lists them - measured 2026-10-15 on
@@ -672,14 +688,16 @@ VOICES = ",".join([
 #: Cosimo, Elsa and Elsa Desktop, interleaved as SAPI enumerates them, none the
 #: default. A REAL configuration and nothing more: an Italian-UI Windows has not
 #: been measured and may list different voices (70-known-bugs.md [B315]).
+#: The five en-US rows are the generated table's (`_EN_VOICES`); the three Italian
+#: rows are typed here, a measurement the registry keeps as R36.it (by hand).
 VOICES_IT = ",".join([
-    "Microsoft David - English (United States)|en-US|0|1",
-    "Microsoft Mark - English (United States)|en-US|0|1",
-    "Microsoft Zira - English (United States)|en-US|0|1",
+    _EN_VOICES[0],
+    _EN_VOICES[1],
+    _EN_VOICES[2],
     "Microsoft Cosimo - Italian (Italy)|it-IT|0|1",
     "Microsoft Elsa - Italian (Italy)|it-IT|0|1",
-    "Microsoft David Desktop - English (United States)|en-US|0|1",
-    "Microsoft Zira Desktop - English (United States)|en-US|0|1",
+    _EN_VOICES[3],
+    _EN_VOICES[4],
     "Microsoft Elsa Desktop - Italian (Italy)|it-IT|0|1",
 ])
 
@@ -773,11 +791,15 @@ GENERICS = chr(10).join([
 # setting one of them to 7 and watching the profile still answer 0.
 
 #: The canonical Windows values. Not sampled - see FontProfile for why.
-FONT_UI_FAMILY = "Segoe UI"
-FONT_UI_SIZE = "12"          # string: Preferences::GetFloat parses text
+#: Generated from the retail captures (`data/retail/system_fonts.json`, R32 of
+#: captures/pinned.json); the size is a string because Preferences::GetFloat parses text,
+#: the monospace size an int (Firefox ships 13 on Windows, 12 in its Unix block).
+_SYSTEM_FONTS = _retail.table("system_fonts")
+FONT_UI_FAMILY = _SYSTEM_FONTS["ui_family"]
+FONT_UI_SIZE = _SYSTEM_FONTS["ui_size"]
 #: Windows' form-control font name, see FontProfile.dialog_family.
-FONT_DIALOG_FAMILY = "MS Shell Dlg 2"
-FONT_MONOSPACE_SIZE = 13     # Firefox ships 13 on Windows, 12 in its Unix block
+FONT_DIALOG_FAMILY = _SYSTEM_FONTS["dialog_family"]
+FONT_MONOSPACE_SIZE = _SYSTEM_FONTS["monospace_size"]
 
 #: The text quality an untuned Windows desktop reports: ClearType.
 FONT_SYSTEM_TEXT_QUALITY = 5

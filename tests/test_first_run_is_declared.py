@@ -2,7 +2,7 @@
 
 On a new profile official Firefox opens the pre-onboarding modal (the terms of
 use) over the page, and until someone accepts the page has no focus and gets no
-mouse event. Every launch here is a new profile. Federico, 2026-11-02: the core
+mouse event. Every launch here is a new profile. The core
 decides it, and by default nothing appears. Measured on official 159.0 with
 coord/firstrun/first_run_probe.py (the reasons are next to the prefs in
 prefs.py): `browser.preonboarding.enabled` false alone gives way to the legacy

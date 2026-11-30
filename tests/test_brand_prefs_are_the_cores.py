@@ -2,7 +2,7 @@
 
 The engine is built with Mozilla's unofficial branding, whose pref file
 (browser/branding/unofficial/pref/firefox-branding.js) differs from the official
-one. Federico, 2026-10-30: the brand is dictated by the core, all of it. So
+one. The brand is dictated by the core, all of it. So
 every pref in which the two files differ is either carried by the engine on
 Mozilla's own line (STEALTH-HOOK, the update prefs) or declared in _BASELINE;
 the core's value is the official one unless DECIDED_OTHERWISE says why.
