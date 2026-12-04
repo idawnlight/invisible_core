@@ -48,7 +48,7 @@ from collections.abc import Set as AbstractSet
 from typing import Optional
 
 from . import environment
-from ._owned_dirs import owned_dir, sweep_owned_dirs
+from ._owned_dirs import LOCK_NAME, owned_dir, release_owned_dir, sweep_owned_dirs
 
 
 # Inherited from WSLg / GNOME / etc. these env vars make Firefox prefer a
@@ -228,9 +228,9 @@ class _LinuxVirtualDisplay:
         # cookie from a file only this user can read, and only the browser,
         # whose environment names that file, presents it.
         #
-        # Named with this process's pid and swept at the next start, like the
-        # session's profile: a display whose owner was killed never reaches
-        # `stop()`, and its cookie directory stayed for good (B268).
+        # Held by a lock and swept at the next start, like the session's
+        # profile: a display whose owner was killed never reaches `stop()`, and
+        # its cookie directory stayed for good (B268).
         sweep_owned_dirs((XAUTH_PREFIX,))
         self._auth_dir = owned_dir(XAUTH_PREFIX)
         self._auth_file = os.path.join(self._auth_dir, "Xauthority")
@@ -430,6 +430,11 @@ class _LinuxVirtualDisplay:
                 pass
             self._auth_file = None
         if self._auth_dir is not None:
+            release_owned_dir(self._auth_dir)
+            try:
+                os.remove(os.path.join(self._auth_dir, LOCK_NAME))
+            except OSError:
+                pass
             try:
                 os.rmdir(self._auth_dir)
             except OSError:

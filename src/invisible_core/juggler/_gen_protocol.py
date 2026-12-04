@@ -416,19 +416,67 @@ def _selftest(text: str) -> int:
     return 1 if (survived or false_positives) else 0
 
 
+def _checkout_target() -> pathlib.Path | None:
+    """The repository's protocol.py when this file runs from a source
+    checkout of invisible_core (`<repo>/pyproject.toml` three levels above
+    the package folder's parent, `<repo>/src/invisible_core/juggler/`), else
+    None. Decided from this file's own location, never from the cwd."""
+    here = pathlib.Path(__file__).resolve()
+    repo = here.parents[3]
+    pyproject = repo / "pyproject.toml"
+    try:
+        is_core = (here.parents[2].name == "src"
+                   and re.search(r'^name\s*=\s*"invisible[-_]core"',
+                                 pyproject.read_text(encoding="utf-8"),
+                                 re.M) is not None)
+    except OSError:
+        is_core = False
+    return here.with_name("protocol.py") if is_core else None
+
+
+def _write_target(out: str | None, ap: argparse.ArgumentParser) -> str:
+    """Where a write may go. Rule: the generator never writes into an
+    installed package (a run once overwrote the installed core)."""
+    if out is None:
+        target = _checkout_target()
+        if target is None:
+            ap.error(
+                "refusing to write: this generator runs from an installed "
+                "package, so it has no default output (it would overwrite "
+                "the installed core). Pass --out "
+                "<repo>/src/invisible_core/juggler/protocol.py. "
+                "Rule: _gen_protocol writes only into a source checkout.")
+        return str(target)
+    parts = {p.lower() for p in pathlib.Path(out).resolve().parts}
+    if parts & {"site-packages", "dist-packages"}:
+        ap.error(
+            "refusing to write %s: it is inside site-packages or "
+            "dist-packages, an installed package. Pass --out "
+            "<repo>/src/invisible_core/juggler/protocol.py. "
+            "Rule: _gen_protocol writes only into a source checkout." % out)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", help="folder of the SHIPPED firefox")
     ap.add_argument("--proto",
                     help="an already-extracted Protocol.js "
                          "(for a jar that will not open)")
-    ap.add_argument("--out", default=str(pathlib.Path(__file__).with_name("protocol.py")))
+    ap.add_argument("--out",
+                    help="where to write protocol.py; the default exists "
+                         "only when this runs from a source checkout")
     ap.add_argument("--check", action="store_true",
                     help="regenerate and compare, without writing")
     ap.add_argument("--selftest", action="store_true",
                     help="known-bad mutations on Protocol.js, "
                          "without a browser")
     a = ap.parse_args()
+
+    if not a.check:
+        a.out = _write_target(a.out, ap)
+    elif a.out is None:
+        a.out = str(pathlib.Path(__file__).with_name("protocol.py"))
 
     if a.proto:
         source, text = (

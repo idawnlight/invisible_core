@@ -244,13 +244,15 @@ def test_stamped_matching_tree_is_served_with_no_network(cache, no_network, seal
 
 
 def _orphan(cache, sealed):
-    """The `.tmp-<tag>-<pid>` tree a download killed during extraction leaves,
+    """The `.tmp-<tag>-<pid>` tree a download killed during extraction leaves:
+    its lock file, held by nobody (the OS dropped the lock when the owner died),
     under a pid that has provably exited: a child spawned and waited for here."""
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait()
     orphan = cache / (".tmp-%s-%d" % (sealed.tag, gone.pid))
     (orphan / "firefox").mkdir(parents=True)
     (orphan / "firefox" / "omni.ja").write_bytes(b"half-extracted")
+    (orphan / ".owner.lock").write_bytes(b"\0")
     return orphan
 
 

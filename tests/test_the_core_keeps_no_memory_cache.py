@@ -38,6 +38,8 @@ EXCEPTIONS: Dict[str, str] = {
     "_cached_asset:FlightSlot": "the class of those flights: a download in progress, empty once it ends",
     "_geo:_egress_flight": "the request in flight, shared by callers that ask at the same moment; empty once it ends",
     "_geo:_egress_lock": "the lock of the flight above",
+    "_owned_dirs:_held": "the locks this process holds on the directories it made, until it removes them: the thing the sweep must not take, state and not a memo",
+    "_owned_dirs:_held_guard": "the lock of the table above",
     "pin:_REPAIR_ATTEMPTED": "a guard against repairing the same pin twice in a row; it holds no value a caller reads",
     "process:_registry": "the live children of this process, the thing the reaper has to end: state, not a memo",
     "process:_registry_lock": "the lock of the registry above",

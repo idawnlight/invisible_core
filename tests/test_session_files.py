@@ -15,12 +15,18 @@ import tempfile
 import psutil
 import pytest
 
-from invisible_core._owned_dirs import sweep_owned_dirs
+from invisible_core._owned_dirs import LOCK_NAME, hold_dir, release_owned_dir, sweep_owned_dirs
 from invisible_core.juggler import SessionFiles, _profile
 from invisible_core.juggler._profile import PROFILE_PREFIX, TMP_PREFIX
 from invisible_core.process import TOKEN_VAR, SessionToken, terminate
 
 pytestmark = pytest.mark.unit
+
+
+def hold(path: pathlib.Path) -> pathlib.Path:
+    path.mkdir()
+    hold_dir(path)
+    return path
 
 
 def test_a_session_directory_carries_its_owner_s_pid():
@@ -35,43 +41,58 @@ def test_a_session_directory_carries_its_owner_s_pid():
         files.remove()
 
 
-def test_the_sweep_removes_only_what_a_gone_process_made(tmp_path):
-    """Dead pid: removed. This process, a live pid (reused or not): kept. A
-    name without a pid, from before the pid was part of it: never touched. A
-    file is not a directory."""
-    reused = 99_999_999
-    alive = lambda pid: pid in (os.getpid(), reused)  # noqa: E731
-    gone = tmp_path / f"{PROFILE_PREFIX}4242_dead"
-    (gone / "saved-telemetry-pings").mkdir(parents=True)
+def _left_by_a_dead_owner(path: pathlib.Path) -> pathlib.Path:
+    """A directory as a killed owner leaves it: the lock file is there and
+    nobody holds its lock (the OS dropped it when the owner died)."""
+    path.mkdir(parents=True)
+    (path / LOCK_NAME).write_bytes(b"\0")
+    return path
+
+
+def test_the_sweep_removes_only_what_nobody_holds(tmp_path):
+    """A lock file nobody holds: removed, whatever pid the name carries. This
+    process's own (held): kept. A directory with no lock file, a pid in its name
+    or not: never touched. A file is not a directory."""
+    gone = _left_by_a_dead_owner(tmp_path / f"{PROFILE_PREFIX}4242_dead")
+    (gone / "saved-telemetry-pings").mkdir()
     (gone / "saved-telemetry-pings" / "ping").write_bytes(b"{}")
-    gone_tmp = tmp_path / f"{TMP_PREFIX}4242_dead"
-    gone_tmp.mkdir()
-    kept = [tmp_path / f"{PROFILE_PREFIX}{os.getpid()}_mine",
-            tmp_path / f"{TMP_PREFIX}{reused}_theirs",
+    gone_tmp = _left_by_a_dead_owner(tmp_path / f"{TMP_PREFIX}4242_dead")
+    mine = hold(tmp_path / f"{PROFILE_PREFIX}{os.getpid()}_mine")
+    kept = [mine,
+            tmp_path / f"{TMP_PREFIX}99999999_no_lock_file",
             tmp_path / f"{PROFILE_PREFIX}oldform",
             tmp_path / "unrelated_4242_x"]
-    for k in kept:
+    for k in kept[1:]:
         k.mkdir()
     afile = tmp_path / f"{PROFILE_PREFIX}4242_file"
     afile.write_bytes(b"x")
+    try:
+        removed = sweep_owned_dirs((PROFILE_PREFIX, TMP_PREFIX), str(tmp_path))
 
-    removed = sweep_owned_dirs((PROFILE_PREFIX, TMP_PREFIX), str(tmp_path), alive=alive)
-
-    assert sorted(removed) == sorted([str(gone), str(gone_tmp)])
-    assert not gone.exists() and not gone_tmp.exists()
-    assert all(k.is_dir() for k in kept), [k for k in kept if not k.is_dir()]
-    assert afile.exists()
+        assert sorted(removed) == sorted([str(gone), str(gone_tmp)])
+        assert not gone.exists() and not gone_tmp.exists()
+        assert all(k.is_dir() for k in kept), [k for k in kept if not k.is_dir()]
+        assert afile.exists()
+    finally:
+        release_owned_dir(mine)
 
 
 def test_a_new_session_sweeps_what_a_killed_owner_left(tmp_path, monkeypatch):
     """⛔ KNOWN-BAD until this: a SIGKILLed owner left its 23 MB profile and
     nothing ever looked at it again (B268). The owner here is a real process
-    that has exited; what it "left" is a directory named with its pid."""
+    that made its directory through `owned_dir` and was killed: the directory
+    is as it left it, and the OS dropped its lock."""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    owner = subprocess.Popen([sys.executable, "-c", "pass"])
+    owner = subprocess.Popen(
+        [sys.executable, "-c",
+         "from invisible_core._owned_dirs import owned_dir\n"
+         "print(owned_dir(%r), flush=True)\n"
+         "input()\n" % PROFILE_PREFIX],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env=dict(os.environ, TMP=str(tmp_path), TEMP=str(tmp_path), TMPDIR=str(tmp_path)))
+    left = pathlib.Path(owner.stdout.readline().strip())
+    owner.kill()
     owner.wait()
-    left = tmp_path / f"{PROFILE_PREFIX}{owner.pid}_left"
-    left.mkdir()
     (left / "places.sqlite").write_bytes(b"x")
     files = SessionFiles(env={})
     try:
@@ -80,6 +101,19 @@ def test_a_new_session_sweeps_what_a_killed_owner_left(tmp_path, monkeypatch):
     finally:
         files.remove()
     assert os.listdir(tmp_path) == []
+
+
+def test_a_session_s_directories_are_held_until_it_removes_them():
+    """Each directory of a session holds its lock for the session's life, and
+    `remove()` leaves nothing: on Windows the lock file is closed first."""
+    files = SessionFiles(env={})
+    for path in (files.profile, files.tmp):
+        assert (pathlib.Path(path) / LOCK_NAME).is_file(), path
+        assert sweep_owned_dirs((PROFILE_PREFIX, TMP_PREFIX)) == []
+        assert pathlib.Path(path).is_dir()
+    files.remove()
+    assert not pathlib.Path(files.profile).exists()
+    assert not pathlib.Path(files.tmp).exists()
 
 
 def test_the_sweep_never_raises(tmp_path):

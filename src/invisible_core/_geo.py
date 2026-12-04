@@ -24,10 +24,12 @@ cause and the remedy: an explicit IANA zone, or a writable cache.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Sequence
 from urllib.parse import quote, urlsplit
 # At import, as in prefs.py: zoneinfo resolves its search path from the real
@@ -36,10 +38,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
-from . import _udp_exit
-from ._geoip_db import ensure_geoip_mmdb
+from . import _udp_exit, environment
+from ._geoip_db import ensure_geoip_mmdb, geoip_mmdb_path
 from ._geoposition import DeclaredPosition, position_to_declare
 from ._locale import SessionLocale, _decide
+
+
+def cached_geoip_mmdb_path() -> Optional[Path]:
+    """Return the local GeoIP MMDB path without making any network request."""
+    override = os.environ.get(environment.GEOIP_MMDB)
+    if override:
+        p = Path(override)
+        return p if p.exists() else None
+    return geoip_mmdb_path()
 
 
 class GeoTimezoneError(RuntimeError):

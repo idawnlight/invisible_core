@@ -155,6 +155,7 @@ include = ["src/invisible_core", "tests", "README.md", "LICENSE", "LICENSE-APACH
 [tool.invisible.hooks]
 pytest = true
 pin = false
+identity = false
 lint = "F821,F811,F601"
 release_tags = ["v", "release-"]
 release_backend = "github"

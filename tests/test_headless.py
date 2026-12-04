@@ -27,11 +27,13 @@ this module has to get right there.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 
 import pytest
 
 import invisible_core._headless as headless
+from invisible_core._owned_dirs import LOCK_NAME, hold_dir, release_owned_dir
 from invisible_core._headless import (
     DESKTOP_ENV,
     _LinuxVirtualDisplay,
@@ -1116,22 +1118,22 @@ def test_a_dual_stack_listener_on_the_x_port_does_not_stop_the_display(monkeypat
 
 def test_a_display_sweeps_the_cookie_directory_of_a_gone_owner(tmp_path, monkeypatch):
     """B268: a display whose owner was killed never reaches `stop()`, and its
-    cookie directory stayed for good. Named with the owner's pid now, and
-    swept by the next display that starts; a live owner's is left alone."""
-    import subprocess
+    cookie directory stayed for good. Held by a lock now, and swept by the next
+    display that starts when nobody holds the lock; one that is held is left
+    alone."""
     import tempfile
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(headless, "_binary_on_path", lambda name: True)
     monkeypatch.setattr(_LinuxVirtualDisplay, "_start_server",
                         lambda self: setattr(self, "_display", ":123"))
-    gone = subprocess.Popen([sys.executable, "-c", "pass"])
-    gone.wait()
-    left = tmp_path / f"{headless.XAUTH_PREFIX}{gone.pid}_left"
+    left = tmp_path / f"{headless.XAUTH_PREFIX}4242_left"
     left.mkdir()
     (left / "Xauthority").write_bytes(b"x")
+    (left / LOCK_NAME).write_bytes(b"\0")      # a dead owner's: the lock file, held by nobody
     mine = tmp_path / f"{headless.XAUTH_PREFIX}{os.getpid()}_mine"
     mine.mkdir()
+    hold_dir(mine)
 
     vd = _LinuxVirtualDisplay()
     vd.start()
@@ -1142,5 +1144,6 @@ def test_a_display_sweeps_the_cookie_directory_of_a_gone_owner(tmp_path, monkeyp
         assert auth.name.startswith(f"{headless.XAUTH_PREFIX}{os.getpid()}_")
     finally:
         vd.stop()
-    mine.rmdir()
+    release_owned_dir(mine)
+    shutil.rmtree(mine)
     assert os.listdir(tmp_path) == []

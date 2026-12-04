@@ -19,7 +19,7 @@ import pathlib
 import shutil
 from typing import Dict, Mapping, Optional
 
-from .._owned_dirs import owned_dir, sweep_owned_dirs
+from .._owned_dirs import owned_dir, release_owned_dir, sweep_owned_dirs
 from .._offloop import off_the_loop
 from ..process import TOKEN_VAR, SessionToken, reap_session
 
@@ -74,9 +74,11 @@ class SessionFiles:
     made inside this process's own, so a caller's ``TMP`` still decides where
     it lives. No page can read where the temporary directory is.
 
-    The names carry this process's pid, and a new session first sweeps the
-    directories of processes that are gone (``_owned_dirs``): what an owner
-    killed before ``remove()`` left behind (B268).
+    Each directory holds a lock for the life of the session, and a new session
+    first sweeps the directories whose lock nobody holds (``_owned_dirs``):
+    what an owner killed before ``remove()`` left behind (B268). A session in
+    another PID namespace that shares the temporary directory is kept by its
+    lock, which a pid could not say.
     """
 
     def __init__(self, profile_dir: Optional[str] = None,
@@ -121,7 +123,12 @@ def remove_profile(directory: str) -> None:
     owned it exits. A profile left behind is a few dozen megabytes; an
     exception here would be a shutdown that fails for a reason nobody cares
     about, on a path the caller has already stopped watching.
+
+    The directory's lock is let go first: Windows cannot delete an open file.
+    A directory with no lock of ours (a profile the caller named is never
+    passed here) is removed as before.
     """
+    release_owned_dir(directory)
     shutil.rmtree(directory, ignore_errors=True)
 
 

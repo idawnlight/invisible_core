@@ -94,7 +94,19 @@ _WIN_LIGHT_COLORS: Dict[str, str] = {
     "ui.buttonborder":              "#000000",
     "ui.captiontext":               "#000000",
     "ui.graytext":                  "#6D6D6D",
-    "ui.highlight":                 "#0078D7",
+    # Windows 11 Highlight and SelectedItem: rgb(0,120,212). The persona is
+    # Windows 11, and its capture is retail Firefox 159.0 (BuildID
+    # 20261022150525) on the windows-2025 runner, Windows Server 2025 24H2,
+    # 10.0.26100.33828, the Windows 11 24H2 family: run 46676225172, catalogued
+    # in RetailCaptures commit ae77866,
+    # captures/firefox-159.0/windows-server-2025/syscolors/2026-12-01/. There
+    # retail answers rgb(0,120,212) for both keywords, GetSysColor(COLOR_HIGHLIGHT)
+    # is #0078D4, the Control Panel Colors value Hilight is "0 120 212" and
+    # aero.theme ColorizationColor is 0XC40078D4. Windows Server 2022
+    # (10.0.20348, the Windows 10 lineage) has #0078D7 / 0XC40078D7, which no
+    # Windows 11 persona answers. The test holds both to
+    # tests/data/palette_windows_11.json.
+    "ui.highlight":                 "#0078D4",
     "ui.highlighttext":             "#FFFFFF",
     "ui.inactiveborder":            "#F4F7FC",
     "ui.inactivecaption":           "#BFCDDB",
@@ -116,7 +128,8 @@ _WIN_LIGHT_COLORS: Dict[str, str] = {
     "ui.marktext":                  "#000000",
     "ui.accentcolor":                  "#0060DF",
     "ui.accentcolortext":           "#FFFFFF",
-    "ui.selecteditem":              "#0078D7",
+    # Same source and value as ui.highlight above.
+    "ui.selecteditem":              "#0078D4",
     "ui.selecteditemtext":          "#FFFFFF",
     "ui.-moz-hyperlinktext":        "#0066CC",
     "ui.-moz-activehyperlinktext":  "#EE0000",
@@ -124,8 +137,9 @@ _WIN_LIGHT_COLORS: Dict[str, str] = {
 }
 
 #: The names whose value changes in the DARK scheme, as `ui.<name>.dark`.
-#: Measured on retail 151 on Windows 11 on 2026-10-17, a `color-scheme: dark`
-#: box against a light one, all 56 keywords. Thirty more change between the
+#: Measured on retail Firefox 151 (Windows) on 2026-10-17, a `color-scheme: dark`
+#: box against a light one, all 56 keywords; the Windows build of that host is
+#: not recorded, and the light accent above is the Windows 11 capture's. Thirty more change between the
 #: schemes (ButtonFace, Canvas, Window...), and none of them belongs here:
 #: content answers them from the engine's own stand-ins
 #: (sNonNativeThemeStandinColors), not from a pref, and both builds matched
