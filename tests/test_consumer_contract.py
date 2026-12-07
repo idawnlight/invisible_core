@@ -113,7 +113,7 @@ CONTRACT = {
         "UDP_EXIT_VALUES",
     },
     "invisible_core._udp_exit": {
-        "context_proxy_command", "launch_proxy_command", "stun_servers",
+        "UdpExitCache", "context_proxy_command", "launch_proxy_command", "stun_servers",
     },
     "invisible_core.constants": set(),
     "invisible_core.launch": {
@@ -296,7 +296,7 @@ def test_the_private_modules_in_the_contract_are_named_as_such():
         'invisible_core._fpforge': 2,
         'invisible_core._offloop': 1,
         'invisible_core._proxy': 1,
-        'invisible_core._udp_exit': 3,
+        'invisible_core._udp_exit': 4,
         'invisible_core.juggler._behaviour': 5,
         'invisible_core.juggler._gen_protocol': 1,
         'invisible_core.juggler._pacing': 1,

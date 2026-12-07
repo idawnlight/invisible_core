@@ -19,6 +19,7 @@ import pathlib
 import shutil
 from typing import Dict, Mapping, Optional
 
+from .._engine_env import AWAY_PREFIX
 from .._owned_dirs import owned_dir, release_owned_dir, sweep_owned_dirs
 from .._offloop import off_the_loop
 from ..process import TOKEN_VAR, SessionToken, reap_session
@@ -86,7 +87,7 @@ class SessionFiles:
         base = dict(os.environ if env is None else env)
         self.token = SessionToken(base.get(TOKEN_VAR, ""))
         self.owns_profile = profile_dir is None
-        sweep_owned_dirs((PROFILE_PREFIX, TMP_PREFIX))
+        sweep_owned_dirs((PROFILE_PREFIX, TMP_PREFIX, AWAY_PREFIX))
         self.tmp = owned_dir(TMP_PREFIX)
         try:
             self.profile = profile_dir or owned_dir(PROFILE_PREFIX)

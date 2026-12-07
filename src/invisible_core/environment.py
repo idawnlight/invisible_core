@@ -109,23 +109,35 @@ MOZ_PASSED = MOZ_SET_BY_THE_CORE + MOZ_DIAGNOSTICS
 # options are compiled in), but the toolkit still maps the host's GLX at startup
 # for the X11 visuals, and GTK itself reads the scale (`GDK_SCALE`,
 # `GDK_DPI_SCALE`), the theme (`GTK_THEME`), the portal, the decorations and
-# the input method from the environment. A value of the host in any of them is a
+# the input method from the environment, its settings from `$XDG_CONFIG_HOME`
+# and `$XDG_CONFIG_DIRS`, and the session bus from `DBUS_SESSION_BUS_ADDRESS`
+# (`dbus-launch` when there is none). A value of the host in any of them is a
 # host value on the road to what a page reads, so the prefixes below go the way
 # of the host's `MOZ_*`: out of the engine's environment, whatever its source.
 
 #: Prefixes of the host's variables that never reach the engine (upper case).
 #: `MOZ_` is the one with a way in (`MOZ_PASSED`); the others have only what
 #: the core writes itself (`TOOLKIT_SET_BY_THE_CORE`).
+#: `FONTCONFIG_` and `FC_` are read by libfontconfig itself: `FONTCONFIG_FILE`, `FONTCONFIG_PATH` and `FONTCONFIG_SYSROOT`
+#: when it builds its configuration (the root in `FcConfigCreate`), `FC_LANG` in `FcGetDefaultLangs`, which
+#: `FcDefaultSubstitute` reaches (`fcdefault.c`), and `FC_DEBUG` for its trace. The engine runs on its own empty
+#: configuration and takes every face from the manifest the core declares (`zoom.stealth.fonts.manifest`), so a host file,
+#: folder, root or language of fontconfig is a host value on the road to the font list and to the language of text with
+#: no `lang`: they never reach the engine. `HOME`, `XDG_CACHE_HOME` and `XDG_DATA_*` stay: they place the profile, the caches and the schemas, and name no font and no language.
 HOST_FAMILIES = ("MOZ_", "MESA_", "LIBGL_", "GALLIUM_", "GALLIVM_", "LP_", "__GL", "__EGL",
-                 "EGL_", "DRI_", "GDK_", "GTK_", "LC_")
-#: Variables of the host's zone and language, by exact name (a prefix would take `TZDIR` and `LANGEXT` along). The
+                 "EGL_", "DRI_", "GDK_", "GTK_", "DBUS_", "LC_", "FONTCONFIG_", "FC_")
+#: Variables of the host by exact name (a prefix would take `TZDIR` and `LANGEXT` along, or every `XDG_` of the
+#: session, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` among them, which pass). The host's zone and language: the
 #: engine's own paths read them before the session's declaration is asked: ICU's default zone and locale
 #: (`intl/icu/source/common/putil.cpp`), fontconfig's default language, the language of text with no `lang`
 #: (`gfxFcPlatformFontList.cpp`). The core writes the language itself, from the session's locale
 #: (`_engine_env.declared_locale`); the zone is the pref `juggler.timezone.override`, and `TZ` is never written.
-HOST_NAMES = ("TZ", "LANG", "LANGUAGE")
+#: And the two directories GTK reads its settings from, which the core points at empty ones of its own
+#: (`_engine_env.away_from_the_host`). `XDG_DATA_HOME` and `XDG_DATA_DIRS` are NOT here: GSettings finds its schemas
+#: under `XDG_DATA_DIRS`, and GTK's file chooser aborts when a schema is missing.
+HOST_NAMES = ("TZ", "LANG", "LANGUAGE", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS")
 #: Written by the core, always, over whatever the caller's environment says
-#: (`_engine_env.DISPLAY_BACKEND`).
-TOOLKIT_SET_BY_THE_CORE = ("GDK_BACKEND",)
+#: (`_engine_env.DISPLAY_BACKEND`, `_engine_env.GTK_DECLARED`, the bus address of `_engine_env.away_from_the_host`).
+TOOLKIT_SET_BY_THE_CORE = ("GDK_BACKEND", "GTK_THEME", "GTK_IM_MODULE", "DBUS_SESSION_BUS_ADDRESS")
 #: Everything of `HOST_FAMILIES` the engine's environment may carry.
 FAMILIES_PASSED = MOZ_PASSED + TOOLKIT_SET_BY_THE_CORE

@@ -334,6 +334,9 @@ def build_launch_plan(
     # exists only for whoever comes through the wrapper. The default is False as
     # it is over there: the point is the default, not the switch.
     show_cursor: Optional[bool] = None,
+    # Whether the engine uses the libraries this project rebuilt: True (the default) or False, written as the one pref
+    # `zoom.stealth.libraries.enabled`. A non-bool is refused before anything is resolved.
+    invisible_libraries: bool = True,
     # Where a SOCKS5 proxy's UDP exit is measured from (`"ip:port"` IPv4 literals; None = the two public defaults).
     # Python only: nothing of it reaches the browser. (This path takes no proxy; the keyword is validated all the same.)
     udp_stun_servers: Optional[List[str]] = None,
@@ -358,7 +361,7 @@ def build_launch_plan(
     from .download import ensure_binary
     from ._fpforge import generate_profile
     from ._geo import prepare_session_geo
-    from .prefs import compose_session_prefs
+    from .prefs import compose_session_prefs, invisible_libraries_prefs
 
     # ⛔ THIS PATH HAS NO PROXY, AND IT SAYS SO BEFORE DOING ANYTHING ELSE. It
     # launches the binary with subprocess, so it holds no protocol connection and
@@ -378,6 +381,9 @@ def build_launch_plan(
             "proxy command on, and a browser launched without the proxy it was "
             "given announces one country and connects from another. Drive the "
             "proxy through invisible_playwright, which holds the connection.")
+
+    # Refused here too, above the binary and the geo: a wrong type must not cost a download or a network call.
+    invisible_libraries_prefs(invisible_libraries)
 
     # <M> Resolved only when it is needed. `ensure_binary` checks the engine
     # against the seal, which is right when we are the ones choosing the engine;
@@ -401,6 +407,10 @@ def build_launch_plan(
         fp, locale=geo.locale, timezone=geo.timezone,
         proxy=proxy, survive_hard_kill=True,
         show_cursor=show_cursor,
+        invisible_libraries=invisible_libraries,
+        # This path starts no display of its own (`build_launch_env` below gets no `display_env`): the browser opens on
+        # the host's, so the core's display is not the one in use.
+        virtual_display=False,
     ).prefs
     pdir = Path(profile_dir)
     write_user_js(pdir, prefs, engine=binary, engine_argv=engine_argv)

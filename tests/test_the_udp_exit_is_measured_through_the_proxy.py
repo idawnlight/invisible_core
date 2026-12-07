@@ -85,6 +85,10 @@ def test_the_measurement_asks_the_servers_by_number_with_a_binding_request_and_n
     servers = stuns()
     with UdpGateway() as gw:
         measure_udp_exit(gw.proxy, EXIT, udp_stun_servers=_addrs(servers), **FAST)
+        # The measurement answers on the first reply, and the gateway reads on a thread of its own: wait until it has read
+        # the first datagram to every server before asking what it saw.
+        wanted = {s.address for s in servers}
+        gw.wait_until(lambda d: {(h, p) for h, p, _ in d} >= wanted, "a datagram to each of %s" % sorted(wanted))
     asked = {(h, p) for h, p, _ in gw.datagrams}
     assert asked == {s.address for s in servers}
     for _h, _p, payload in gw.datagrams:
@@ -128,6 +132,7 @@ def test_three_lost_datagrams_within_the_budget_is_unmeasured(stuns):
     servers = stuns()
     with UdpGateway(drop_first=3) as gw:
         assert measure_udp_exit(gw.proxy, EXIT, udp_stun_servers=_addrs(servers), **FAST) == "unmeasured"
+        gw.wait_for_datagrams(6)  # the gateway reads on its own thread: wait for the 3 + 3 the measurement sent
         # Exactly 3 transmissions to each of the two servers.
         counts = {}
         for h, p, _ in gw.datagrams:
@@ -197,9 +202,15 @@ def test_a_proxy_nothing_listens_at_is_unmeasured_inside_the_budget():
     assert time.monotonic() - started < FAST["budget"] + 0.4
 
 
-def test_the_real_budget_is_three_seconds_and_the_schedule_is_ices():
-    assert _udp_exit.BUDGET == 3.0
-    assert _udp_exit.SCHEDULE == (0.0, 0.5, 1.0)
+def test_the_real_schedule_is_nicers_and_there_is_no_budget_of_our_own():
+    """The time Firefox itself gives a STUN server: rto 100 ms, doubled after each of 7 transmissions, then 16 rto more
+    (`stun_client_ctx.cpp`). Not a constant of ours: the module has no `BUDGET`."""
+    assert _udp_exit.SCHEDULE == (0.0, 0.1, 0.3, 0.7, 1.5, 3.1, 6.3)
+    assert _udp_exit.END == 11.1
+    assert not hasattr(_udp_exit, "BUDGET")
+    assert _udp_exit.nicer_schedule() == (_udp_exit.SCHEDULE, _udp_exit.END)
+    # the function is the loop of the engine, not a table: another timer gives another end
+    assert _udp_exit.nicer_schedule(rto_ms=500, max_transmits=3) == ((0.0, 0.5, 1.5), 10.5)
 
 
 # (6) only SOCKS5 -------------------------------------------------------------------------------
@@ -340,6 +351,7 @@ def _geo_step_whose_discovery_waits_for_the_udp_side(declared, monkeypatch, *, s
 
         monkeypatch.setattr(_geo, "discover_egress_ip", discovery)
         monkeypatch.setattr(_udp_exit, "SCHEDULE", (0.0, 0.1, 0.2))
+        monkeypatch.setattr(_udp_exit, "END", 0.8)
         if serial:
             real_start = _udp_exit.start_measurement
 
@@ -510,8 +522,8 @@ def test_the_core_client_keeps_the_launch_servers_for_its_contexts():
     assert "udp_stun_servers" in inspect.signature(instance.Browser.__init__).parameters
 
 
-def test_a_proxy_is_measured_every_time_a_context_is_given_it(declared):
-    """Nothing is kept: two contexts given the same proxy are two measurements (two associations at the gateway)."""
+def test_a_proxy_is_measured_every_time_the_bare_measurement_is_asked(declared):
+    """The measurement itself keeps nothing (a browser's `UdpExitCache` does): two calls are two associations."""
     servers = declared(EXIT)
     with UdpGateway() as gw:
         first = _udp_exit.measure_proxy_udp(gw.proxy, servers)
@@ -521,16 +533,18 @@ def test_a_proxy_is_measured_every_time_a_context_is_given_it(declared):
         assert gw.associates == 2, "the second context measured again: the core remembers no verdict"
 
 
-def test_two_contexts_with_one_proxy_make_two_measurements_through_the_core_client(declared):
+def test_two_contexts_with_one_proxy_make_one_measurement_through_the_core_client(declared):
+    """A browser keeps the final verdict of an endpoint for its own life: the second context reuses it."""
     import types
     from invisible_core.juggler.instance import Browser
     sent = []
     fake = types.SimpleNamespace(ENGINE_OPTIONS=Browser.ENGINE_OPTIONS, udp_stun_servers=declared(EXIT),
+                                 udp_exit_cache=_udp_exit.UdpExitCache(),
                                  context_send=lambda method, params, **kw: sent.append((method, params)))
     with UdpGateway() as gw:
         Browser.apply_context_options(fake, "ctx-1", {"proxy": gw.proxy})
         Browser.apply_context_options(fake, "ctx-2", {"proxy": gw.proxy})
-        assert gw.associates == 2
+        assert gw.associates == 1
     assert [p["udp"] for m, p in sent if m == "Browser.setContextProxy"] == ["coherent", "coherent"]
 
 

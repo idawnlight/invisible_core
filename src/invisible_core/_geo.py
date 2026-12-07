@@ -1020,6 +1020,10 @@ def prepare_session_geo(
     literals, ``None`` for the two public defaults (:data:`invisible_core._udp_exit.DEFAULT_STUN_SERVERS`). A name or
     a bad port raises ``ValueError`` naming the parameter, with or without a proxy. It is a parameter of the Python
     launch alone: it goes nowhere near the browser's environment, argv, prefs or pipe.
+
+    ``SessionGeo.udp_exit`` is always FINAL: this call waits for the UDP exchange, which has no deadline of its own (it ends
+    by an answer, a refusal, the control connection closing or the end of nICEr's schedule, 11.1 s:
+    :mod:`invisible_core._udp_exit`), so what a page sees of the proxy never depends on the host's speed.
     """
     stun_servers = _udp_exit.stun_servers(udp_stun_servers)
     tz = (timezone or "").strip()

@@ -331,6 +331,50 @@ _MONOSPACE_LANG_GROUPS = (
 
 
 # ──────────────────────────────────────────────────────────────────────
+#  Windows LookAndFeel integers that the GTK build would answer from the host
+#
+#  A page reads these through the scrollbar it can measure and the caret it can
+#  see; LookAndFeel asks the user pref first (`nsXPLookAndFeel::GetIntValue`,
+#  `GetFloatValue`: the names are the `sIntPrefs` / `sFloatPrefs` tables of
+#  widget/nsXPLookAndFeel.cpp) and the platform second, and the GTK platform
+#  answers each from the theme the host runs. On Windows every one is a
+#  constant of the code, the same on every Windows, so it is declared here as
+#  that constant, never per seed and never from a table of ours: the line that
+#  decides it is the comment of each pref (Firefox 159, the engine's tree).
+#  All are ints for the reader (`test_pref_types`), the caret ratio included:
+#  the float table is read with GetInt and divided by 100.
+# ──────────────────────────────────────────────────────────────────────
+_WIN_LOOK_AND_FEEL: Dict[str, int] = {
+    # widget/windows/nsLookAndFeel.cpp:569-570 `aResult = eScrollArrowStyle_Single`;
+    # eScrollArrowStyle_Single = eScrollArrow_StartBackward | eScrollArrow_EndForward
+    # = 0x1000 | 0x0001 = 4097 (widget/LookAndFeel.h:370-372, the two values at :362 and :365).
+    # Reader: widget/nsXPLookAndFeel.cpp:105.
+    "ui.scrollArrowStyle":                                4097,
+    # NativeGetFloat of the Windows build (widget/windows/nsLookAndFeel.cpp:726-744) has
+    # no case for FloatID::CaretAspectRatio, so it fails and the caller's default
+    # answers: `LookAndFeel::GetFloat(FloatID::CaretAspectRatio, 0.0f)` at
+    # layout/base/nsCaret.cpp:93 (default in widget/LookAndFeel.h:496). 0.0 is the
+    # pref 0 (GetFloatValue reads the pref as an int over 100,
+    # widget/nsXPLookAndFeel.cpp:1035-1040). Reader: widget/nsXPLookAndFeel.cpp:174.
+    "ui.caretAspectRatio":                                0,
+    # widget/windows/nsLookAndFeel.cpp:515-517 left = 0, :518-521 middle and right = 3.
+    # The meaning of the four values is the comment at widget/LookAndFeel.h:78-83:
+    # 0 scrolls one line, 1 one page, 2 to the end, 3 the button is ignored.
+    # Readers: widget/nsXPLookAndFeel.cpp:106-108.
+    "ui.scrollButtonLeftMouseButtonAction":               0,
+    "ui.scrollButtonMiddleMouseButtonAction":             3,
+    "ui.scrollButtonRightMouseButtonAction":              3,
+    # widget/windows/nsLookAndFeel.cpp:614-615 `aResult = 0`; the values are the
+    # comment at widget/LookAndFeel.h:165-167 (0: the button repeats only while the
+    # cursor is on it). Reader: widget/nsXPLookAndFeel.cpp:128.
+    "ui.scrollbarButtonAutoRepeatBehavior":               0,
+    # widget/windows/nsLookAndFeel.cpp:626-627 `aResult = 0` (a Boolean, id at widget/LookAndFeel.h:65
+    # and its comment at :64). Reader: widget/nsXPLookAndFeel.cpp:100.
+    "ui.allowOverlayScrollbarsOverlap":                   0,
+}
+
+
+# ──────────────────────────────────────────────────────────────────────
 #  Baseline - applied to every session regardless of Profile.
 # ──────────────────────────────────────────────────────────────────────
 
@@ -988,59 +1032,9 @@ _BASELINE: Dict[str, Any] = {
 
     # Navigator identity (locked to Windows Firefox 150).
     **_NAVIGATOR_OVERRIDES,
-}
 
-
-# ──────────────────────────────────────────────────────────────────────
-#  Windows hidden-desktop workarounds - when headless=True on Windows,
-#  Firefox is CREATED on a fresh Win32 desktop (`_headless._WindowsVirtualDesktop`,
-#  named in `STARTUPINFO.lpDesktop` by the wrapper's spawner). Two of the
-#  engine's sandboxes assume the parent lives on the interactive desktop, and
-#  each of the two keys below closes one of those assumptions. They are
-#  emitted only when `virtual_display=True`, i.e. only when that desktop was
-#  actually created (B172: the REAL fact, never a guess from the platform).
-#
-#  The path this replaced, for the record: from 2026-06-11 to 2026-09-20 the
-#  window was hidden by a DWMWA_CLOAK inside the binary instead, on the normal
-#  desktop, and these two keys were dead code. The owner chose a stock engine
-#  on this surface and the desktop as the hiding place, which is also what
-#  the mass-test harness had used since 2026-05.
-#
-#  Rejected before either key, measured 2026-05-05 (`22-patch-port-history.md`
-#  §P16): forcing WARP (`layers.d3d11.force-warp`, `webgl.angle.force-warp`)
-#  gives "Microsoft Basic Render Driver" and WebGL fields still null under
-#  load; `webgl.out-of-process=False` moves WebGL into the content sandbox,
-#  where ANGLE crashes the content process.
-# ──────────────────────────────────────────────────────────────────────
-
-_WIN_VIRT_DESKTOP_WORKAROUNDS: Dict[str, Any] = {
-    # FF150 regression vs FF146 on CreateDesktop alt-desktop:
-    # The GPU process sandbox (level=1, default since FF110) tries to parent
-    # its compositor window to the parent process's window. Our worker spawns
-    # Firefox on a CreateDesktop-created alt desktop - parent and GPU process
-    # do not share the same desktop/HWND namespace, so window parenting fails
-    # silently. WebRender falls back to "Software D3D11" and OOP-WebGL never
-    # publishes a hardware ANGLE renderer → getContext('webgl') returns a
-    # context but extensions/parameters/$hash all come back null/empty (FF146
-    # had a more permissive sandbox, so the same setup worked there).
-    # Bugzilla refs: 1798091, 1524591, 1229829. Lowering the GPU sandbox to 0
-    # restores hardware compositor + functional WebGL on alt desktops.
-    "security.sandbox.gpu.level": 0,
-    # Same root cause as above, content process side. Wrapper repo issue #18
-    # (tab crash on cross-process navigation under headless=True). Sandbox
-    # content level > 4 puts content processes on the sandbox's own
-    # kAlternateWinstation (see security/sandbox/win/src/sandboxbroker/
-    # sandboxBroker.cpp line 1113-1114:
-    # `if (aSandboxLevel > 4) config->SetDesktop(kAlternateWinstation)`).
-    # Combined with our CreateDesktop alt-desktop, that puts browser process
-    # and content processes on DIFFERENT desktops. Cross-process navigation
-    # then fails window parenting between parent and child, the content
-    # process exits cleanly (exitCode=0, signal=null) and Playwright fires
-    # page.on('crash') ~10s after page load. Lowering content sandbox to 4
-    # keeps content processes on the same desktop as the browser process,
-    # which is what we want here (still tight enough - level 4 blocks
-    # file/registry write, network calls, hardware access).
-    "security.sandbox.content.level": 4,
+    # The LookAndFeel integers of Windows (above).
+    **_WIN_LOOK_AND_FEEL,
 }
 
 
@@ -1289,6 +1283,11 @@ def _apply_screen(prefs: Dict[str, Any], profile: Profile) -> None:
     # The engine reads it as the client origin of a popup for an out-of-process
     # frame before its first matrix (retail 159.0: 31 / 38 / 45 / 58).
     prefs["zoom.stealth.screen.popup_client_top"] = frame.popup_client_top
+    # The screen itself in device pixels, so the engine builds Mozilla's own screens
+    # (ScreenHelperWin / ScreenHelperGTK) as the declared one; the work area below is
+    # this minus the taskbar.
+    prefs["zoom.stealth.screen.device_width"]  = profile.screen.device_width
+    prefs["zoom.stealth.screen.device_height"] = profile.screen.device_height
     prefs["zoom.stealth.screen.avail_device_width"]  = profile.screen.avail_device_width
     prefs["zoom.stealth.screen.avail_device_height"] = profile.screen.avail_device_height
     # DEAD, and kept only so the next reader does not re-add them. Neither name
@@ -1598,6 +1597,20 @@ def _apply_fonts(prefs: Dict[str, Any], profile: Profile) -> None:
     # binary keeps its own file as the floor.
     if profile.font.manifest:
         prefs["zoom.stealth.fonts.manifest"] = profile.font.manifest
+    # Linux only. `gfx.bundled-fonts.activate` has two readers on Linux,
+    # gfx/thebes/gfxFcPlatformFontList.cpp:1763 and :1945, and both call
+    # ActivateBundledFonts, whose only effect is FcConfigAppFontAddDir(<GRE>/fonts):
+    # a scan of the bundle folder by fontconfig. The engine takes every face from
+    # the manifest above, and the screenshot path asks the manifest too, so the
+    # scan adds nothing a page can read and only reaches into the host's fontconfig.
+    # On Windows the same pref feeds gfx/thebes/gfxDWriteFontList.cpp:1684 and
+    # :1761, the bundled collection the Windows engine draws from, so it is NOT
+    # declared there. `sys.platform` names the ENGINE's platform here: the core
+    # launches only the engine asset of the host it runs on
+    # (download.py `seal.asset_for(sys.platform, platform.machine())`), and no
+    # other helper decides which engine is launched.
+    if sys.platform.startswith("linux"):
+        prefs["gfx.bundled-fonts.activate"] = 0
 
 
 # Font LIST - nothing to configure, and that is a different question from the
@@ -1906,18 +1919,6 @@ def _apply_extension_lists(prefs: Dict[str, Any], persona) -> None:
         prefs["zoom.stealth.webgl2.extensions"] = ""
 
 
-def _apply_platform_workarounds(prefs: Dict[str, Any], *, virtual_display: bool) -> None:
-    """`setdefault`, deliberately: anything a section above chose already wins."""
-    # No Linux table. It held `gfx.webrender.all=False`, the engine's own default, which does nothing: WebRender is mandatory in 159 and on
-    # llvmpipe `gfx.webrender.reject-software-driver` (true on GTK) is what sends it to software WebRender. The reason it carried
-    # ("`ConnectToCompositor` retries forever under Xvfb") named a function that is not in 159's gfx/ or widget/. A pref is declared once and only if it does something.
-
-    # Windows virtual-desktop workarounds (headless=True on Windows).
-    if virtual_display and sys.platform == "win32":
-        for k, v in _WIN_VIRT_DESKTOP_WORKAROUNDS.items():
-            prefs.setdefault(k, v)
-
-
 def _apply_caller_overlay(prefs: Dict[str, Any],
                           extra_prefs: Optional[Dict[str, Any]]) -> None:
     """LAST, so users can override anything we set.
@@ -1960,14 +1961,14 @@ def translate_profile_to_prefs(
                          REQUIRED: a missing zone is refused, never left to
                          the host (see ``_apply_timezone``).
         extra_prefs:     Optional overlay applied LAST.
-        virtual_display: When True on Windows, apply GPU-disabling workarounds
-                         to prevent the GPU process from crashing on virtual
-                         desktops that have no D3D11 backend.
+        virtual_display: Accepted so that callers need not change; it writes
+                         no ``security.sandbox.*`` pref. The hidden desktop
+                         is made to fit the browser's own sandbox
+                         (``_headless``).
 
     The body is the ORDER, and the order is the contract: the caller overlay
-    runs last so it can override or delete anything, and the platform
-    workarounds `setdefault` so they never take a choice away from a section
-    above them. Each step keeps the reasoning it was written with.
+    runs last so it can override or delete anything. Each step keeps the
+    reasoning it was written with.
     """
     prefs: Dict[str, Any] = dict(_BASELINE)
 
@@ -1988,7 +1989,6 @@ def translate_profile_to_prefs(
     _apply_timezone(prefs, timezone)
     _apply_render_seed(prefs, profile)
     _apply_extension_lists(prefs, persona)
-    _apply_platform_workarounds(prefs, virtual_display=virtual_display)
     _apply_caller_overlay(prefs, extra_prefs)
 
     return prefs
@@ -2153,6 +2153,33 @@ def show_cursor_prefs(show_cursor: Any) -> Dict[str, Any]:
     return {"stealthfox.showcursor": bool(show_cursor)}
 
 
+#: Whether the engine uses the libraries this project rebuilt, when the caller does not say. The engine reads the pref
+#: below; in this release nothing a page reads depends on it (only the engine's own gtest does).
+DEFAULT_INVISIBLE_LIBRARIES = True
+
+#: The one pref that carries the choice, declared here and nowhere else.
+INVISIBLE_LIBRARIES_PREF = "zoom.stealth.libraries.enabled"
+
+
+def invisible_libraries_prefs(invisible_libraries: Any) -> Dict[str, Any]:
+    """The pref implied by an ``invisible_libraries=`` value: always written, true unless the caller says False.
+
+    Only a bool is accepted. ``0``, ``"false"`` or ``None`` would be written as the truth of a different question, so
+    each is refused here, at the launch entry point, naming the parameter.
+    """
+    if not isinstance(invisible_libraries, bool):
+        raise TypeError("invisible_libraries must be a bool (True or False), not %s"
+                        % type(invisible_libraries).__name__)
+    return {INVISIBLE_LIBRARIES_PREF: invisible_libraries}
+
+
+#: Whether the display the engine runs on is the core's own: the hidden display the core starts for headless=True (the
+#: Linux Xvfb, the Windows private desktop). No host input exists on it, so the engine reads this pref to know that and,
+#: on such a display, does not read the host pointer. The core states a fact here, not a preference: it is always
+#: written, and it is plain assignment, so a caller's `extra_prefs` cannot override it.
+DISPLAY_CORE_OWNED_PREF = "zoom.stealth.display.core_owned"
+
+
 def compose_session_prefs(
     profile: Profile,
     *,
@@ -2165,6 +2192,7 @@ def compose_session_prefs(
     show_cursor: Any = None,
     survive_hard_kill: bool = False,
     preload_newtab: Optional[bool] = None,
+    invisible_libraries: bool = DEFAULT_INVISIBLE_LIBRARIES,
 ) -> ComposedPrefs:
     """Every pref a session runs with, in one place.
 
@@ -2182,6 +2210,8 @@ def compose_session_prefs(
     differs: the direct-launch path writes a `user.js`, the Playwright path
     passes a dict to `firefox_user_prefs=`.
     """
+    # Refused before anything is composed, so a wrong type never reaches the geo or the profile.
+    libraries = invisible_libraries_prefs(invisible_libraries)
     prefs = translate_profile_to_prefs(
         profile,
         locale=locale,
@@ -2269,6 +2299,14 @@ def compose_session_prefs(
     # own (`extra_prefs`) wins over both, as for every other layer.
     if preload_newtab is not None:
         prefs.setdefault("browser.newtab.preload", bool(preload_newtab))
+    # ALWAYS WRITTEN, true or false: the engine is told, it never decides. A pref of the caller's own (`extra_prefs`) wins, as
+    # for every other layer.
+    for name, value in libraries.items():
+        prefs.setdefault(name, value)
+    # ALWAYS WRITTEN, on every platform, true exactly when `virtual_display` says the core started the display. Plain
+    # assignment, not `setdefault`, and after the caller's overlay: this is a fact about the session, so `extra_prefs`
+    # cannot change it.
+    prefs[DISPLAY_CORE_OWNED_PREF] = bool(virtual_display)
     if survive_hard_kill:
         # A persistent profile can be hard-killed - a manager Stop, or a kill
         # mid-startup on a rapid relaunch. Keep Firefox from counting that as a

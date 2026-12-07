@@ -195,6 +195,8 @@ COMMANDS = {'Browser.addBinding': {'params': {'fields': {'browserContextId': {'k
                                                       'viewport': {'k': 'Nullable',
                                                                    'of': {'fields': {'deviceScaleFactor': {'k': 'Optional',
                                                                                                            'of': {'k': 'Number'}},
+                                                                                     'isDeclaredDefault': {'k': 'Optional',
+                                                                                                           'of': {'k': 'Boolean'}},
                                                                                      'isMobile': {'k': 'Optional',
                                                                                                   'of': {'k': 'Boolean'}},
                                                                                      'screenSize': {'k': 'Optional',

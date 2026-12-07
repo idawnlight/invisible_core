@@ -14,10 +14,7 @@ import sys
 import pytest
 
 from invisible_core._fpforge import generate_profile
-from invisible_core.prefs import (
-    _WIN_VIRT_DESKTOP_WORKAROUNDS,
-    translate_profile_to_prefs,
-)
+from invisible_core.prefs import translate_profile_to_prefs
 
 pytestmark = pytest.mark.unit
 
@@ -30,7 +27,3 @@ def test_canvas_is_not_accelerated_on_any_host(monkeypatch, platform, virtual_di
     prefs = translate_profile_to_prefs(generate_profile(seed=seed), timezone="America/New_York",
                                        virtual_display=virtual_display)
     assert prefs["gfx.canvas.accelerated"] is False
-
-
-def test_declared_once_not_in_a_platform_table():
-    assert "gfx.canvas.accelerated" not in _WIN_VIRT_DESKTOP_WORKAROUNDS

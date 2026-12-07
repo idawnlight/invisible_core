@@ -348,7 +348,7 @@ def test_extra_prefs_empty_dict_is_no_op():
 
 
 # ──────────────────────────────────────────────────────────────────────
-#  System colors / dark theme (platform-agnostic - palette is Win10)
+#  System colors / dark theme (platform-agnostic - palette is Windows 11)
 # ──────────────────────────────────────────────────────────────────────
 
 
@@ -443,21 +443,17 @@ def test_xvfb_workarounds_absent_on_windows(monkeypatch):
 
 
 @pytest.mark.unit
-def test_virtual_display_workaround_applied_on_windows(monkeypatch):
-    # VD1
+@pytest.mark.parametrize("virtual_display", [False, True])
+def test_the_hidden_desktop_writes_no_sandbox_pref_on_windows(monkeypatch, virtual_display):
+    # VD1: the hidden desktop is made to fit the browser's own sandbox
+    # (``_headless._label_the_hidden_desktop``), so Firefox's own levels apply (content 9,
+    # GPU 2) and the core writes no ``security.sandbox.*`` key. On a desktop with no Low
+    # label retail 159.0's GPU process dies (3 of 3 launches), so the label is the fix,
+    # not lower levels.
     monkeypatch.setattr(sys, "platform", "win32")
     p = generate_profile(seed=42)
-    prefs = translate_profile_to_prefs(p, virtual_display=True, timezone="America/New_York")
-    assert prefs["security.sandbox.gpu.level"] == 0
-
-
-@pytest.mark.unit
-def test_virtual_display_workaround_absent_when_disabled(monkeypatch):
-    # VD2
-    monkeypatch.setattr(sys, "platform", "win32")
-    p = generate_profile(seed=42)
-    prefs = translate_profile_to_prefs(p, virtual_display=False, timezone="America/New_York")
-    assert "security.sandbox.gpu.level" not in prefs
+    prefs = translate_profile_to_prefs(p, virtual_display=virtual_display, timezone="America/New_York")
+    assert [k for k in prefs if k.startswith("security.sandbox.")] == []
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -536,7 +532,7 @@ def test_webgl_extensions_preserved_on_linux(monkeypatch):
 
 @pytest.mark.unit
 def test_xvfb_workarounds_applied_on_linux(monkeypatch):
-    # XW1: there is no Linux table any more (it held one dead pref, see _apply_platform_workarounds):
+    # XW1: there is no Linux table any more (it held one dead pref):
     # nothing of it reaches the prefs, and what a caller passes in ``extra_prefs`` still wins.
     monkeypatch.setattr(sys, "platform", "linux")
     p = generate_profile(seed=42)
@@ -563,14 +559,13 @@ def test_xvfb_workarounds_caller_can_override(monkeypatch):
 
 
 @pytest.mark.unit
-def test_virtual_display_no_op_on_linux(monkeypatch):
-    # VD3: ``virtual_display`` is a Windows-only concept (CreateDesktop
-    # alt-desktop GPU sandbox workaround). Even when True, Linux must
-    # not pick up ``security.sandbox.gpu.level``.
+def test_virtual_display_writes_no_sandbox_pref_on_linux(monkeypatch):
+    # VD3: Even when True, Linux writes no ``security.sandbox.*`` pref: Firefox's own
+    # defaults apply under Xvfb.
     monkeypatch.setattr(sys, "platform", "linux")
     p = generate_profile(seed=42)
     prefs = translate_profile_to_prefs(p, virtual_display=True, timezone="America/New_York")
-    assert "security.sandbox.gpu.level" not in prefs
+    assert [k for k in prefs if k.startswith("security.sandbox.")] == []
 
 
 # ──────────────────────────────────────────────────────────────────────

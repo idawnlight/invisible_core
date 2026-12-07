@@ -82,10 +82,14 @@ def test_every_moz_variable_the_core_writes_is_in_the_declared_list():
 def test_the_registry_declares_exactly_these_lists():
     assert environment.MOZ_SET_BY_THE_CORE == SET_BY_THE_CORE
     assert environment.MOZ_DIAGNOSTICS == DIAGNOSTICS
-    assert environment.TOOLKIT_SET_BY_THE_CORE == ("GDK_BACKEND",)
+    assert environment.TOOLKIT_SET_BY_THE_CORE == TOOLKIT_SET_BY_THE_CORE
 
 
 # --- the GL and toolkit families of Linux: the same rule ------------------------------------------
+
+#: What the core writes of the toolkit itself, over the host's: the display backend, the theme, the input method and
+#: the session bus (`_engine_env`). The host's value of these never arrives; the core's does.
+TOOLKIT_SET_BY_THE_CORE = ("GDK_BACKEND", "GTK_THEME", "GTK_IM_MODULE", "DBUS_SESSION_BUS_ADDRESS")
 
 #: What drives the GL and the toolkit on a Linux host, and a page can read through them: the scale
 #: (devicePixelRatio), the theme (system colors), the GL stack the toolkit maps at startup.
@@ -105,19 +109,29 @@ HOST_TOOLKIT = {
     "GTK_THEME": "Adwaita:dark",
     "GTK_USE_PORTAL": "1",
     "GTK_IM_MODULE": "ibus",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+    "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/var/run/dbus/system_bus_socket",
+    "XDG_CONFIG_HOME": "/srv/desktop/xdg-config",
+    "XDG_CONFIG_DIRS": "/etc/xdg",
 }
+#: Of those, the ones the core writes itself (and so are in the environment, with the core's value).
+WRITTEN_BY_THE_CORE = TOOLKIT_SET_BY_THE_CORE + ("XDG_CONFIG_HOME", "XDG_CONFIG_DIRS")
 
 
 @pytest.mark.parametrize("name", sorted(HOST_TOOLKIT))
 def test_a_gl_or_toolkit_variable_of_the_host_does_not_reach_the_engine(name, monkeypatch):
     monkeypatch.setenv(name, HOST_TOOLKIT[name])
     env = build_launch_env({})
-    assert name not in env, "%s=%s of the host reached the engine" % (name, HOST_TOOLKIT[name])
+    if name in WRITTEN_BY_THE_CORE:
+        assert name in env and env[name] != HOST_TOOLKIT[name], "%s of the host reached the engine, or the core's was not written" % name
+    else:
+        assert name not in env, "%s=%s of the host reached the engine" % (name, HOST_TOOLKIT[name])
 
 
 def test_the_toolkit_families_are_dropped_from_a_callers_environment_too():
     env = build_launch_env({}, base_env={"PATH": "/usr/bin", "HOME": "/home/x", **HOST_TOOLKIT})
-    assert not [k for k in env if k in HOST_TOOLKIT], sorted(k for k in env if k in HOST_TOOLKIT)
+    assert not [k for k in env if k in HOST_TOOLKIT and k not in WRITTEN_BY_THE_CORE], sorted(k for k in env if k in HOST_TOOLKIT)
+    assert not [k for k in WRITTEN_BY_THE_CORE if k not in env or env[k] == HOST_TOOLKIT.get(k)], "the core's value replaces the host's"
     assert env["PATH"] == "/usr/bin" and env["HOME"] == "/home/x", "only the declared families are filtered"
 
 
@@ -141,9 +155,10 @@ def test_the_scale_of_the_host_does_not_reach_the_engine():
 
 
 def test_the_theme_of_the_host_does_not_reach_the_engine():
-    """GTK_THEME decides the system colors (`CSS system colors`, `prefers-color-scheme`) of a GTK engine."""
+    """GTK_THEME decides the system colors (`CSS system colors`, `prefers-color-scheme`) of a GTK engine: the core's
+    theme is the one that arrives."""
     env = build_launch_env({}, base_env={"GTK_THEME": "Adwaita:dark"})
-    assert "GTK_THEME" not in env, env
+    assert env["GTK_THEME"] == "Adwaita", env
 
 
 # --- the zone and the language of the host: declared by the core, never inherited -------------------

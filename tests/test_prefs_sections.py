@@ -49,39 +49,6 @@ def test_the_caller_overlay_can_delete_a_pref_entirely(profile):
     assert key not in got
 
 
-@pytest.mark.parametrize("platform,table", [
-    ("win32", "_WIN_VIRT_DESKTOP_WORKAROUNDS"),
-])
-def test_the_platform_workarounds_never_take_a_choice_away(
-        monkeypatch, platform, table):
-    """`setdefault`, so a section above always wins. Anything else and a
-    workaround silently overrides a sampled value on one platform only - a bug
-    that reproduces on one developer's machine and nowhere else.
-
-    BOTH branches, with the platform patched. The first version of this ran on
-    the host platform only, and a mutation flipping the LINUX branch to plain
-    assignment SURVIVED the whole suite on Windows - the exact "reproduces
-    nowhere you are looking" shape the test is about. Measured: with
-    `sys.platform` left alone, 1 of the 2 mutations was caught; patched, both.
-    """
-    monkeypatch.setattr(P.sys, "platform", platform)
-    sentinel = object()
-    prefs = {key: sentinel for key in getattr(P, table)}
-    assert prefs, f"{table} is empty; this test would pass over nothing"
-
-    P._apply_platform_workarounds(prefs, virtual_display=True)
-
-    assert all(v is sentinel for v in prefs.values()), (
-        f"a {platform} workaround overwrote a value the pipeline had already "
-        f"chosen")
-
-    # And it DOES apply them when nothing chose first, or the parametrisation
-    # above would pass against a function that does nothing at all.
-    fresh = {}
-    P._apply_platform_workarounds(fresh, virtual_display=True)
-    assert set(fresh) == set(getattr(P, table))
-
-
 def test_the_pipeline_runs_the_overlay_last():
     """Read off the source, because the property is the ORDER and the order is
     only visible as a sequence of calls."""
@@ -96,7 +63,7 @@ def test_the_pipeline_runs_the_overlay_last():
     assert calls[-1] == "_apply_caller_overlay", (
         f"the caller overlay is not last; the pipeline ends with {calls[-1]!r}, "
         f"so a user override can be silently overwritten by whatever follows it")
-    assert calls[-2] == "_apply_platform_workarounds"
+    assert calls[-2] == "_apply_extension_lists"
     assert calls[0] == "_apply_gpu_persona", (
         "the persona must be applied first: _apply_extension_lists is told "
         "whether one was, and everything else may overwrite what it set")
@@ -286,3 +253,59 @@ def test_uploading_a_real_file_is_allowed_by_the_parent_process(profile):
     assert prefs.get("dom.file.createInChild") is True, (
         "without dom.file.createInChild every file upload fails with an "
         "InvalidStateError that names nothing: see [B178]")
+
+
+# ------------------------------------------------- the bundled fonts pref
+
+BUNDLED_FONTS = "gfx.bundled-fonts.activate"
+
+
+def _emitted(profile, platform, monkeypatch):
+    monkeypatch.setattr(P.sys, "platform", platform)
+    return dict(P.compose_session_prefs(profile, locale="en-US", timezone="America/New_York").prefs)
+
+
+def test_on_linux_the_bundled_fonts_are_not_activated(profile, monkeypatch):
+    """Its Linux readers (gfxFcPlatformFontList.cpp:1763 and :1945) only scan <GRE>/fonts into the
+    host's fontconfig; the faces come from the manifest."""
+    prefs = _emitted(profile, "linux", monkeypatch)
+    assert prefs.get(BUNDLED_FONTS) == 0 and type(prefs[BUNDLED_FONTS]) is int, prefs.get(BUNDLED_FONTS)
+
+
+def test_on_windows_the_bundled_fonts_pref_is_left_to_the_engine(profile, monkeypatch):
+    """On Windows it feeds gfxDWriteFontList.cpp:1684 and :1761, the bundled collection the engine draws from."""
+    assert BUNDLED_FONTS not in _emitted(profile, "win32", monkeypatch)
+
+
+# ---------------------------------------- the LookAndFeel integers of Windows
+
+#: pref -> (value, what decides it on Windows in Firefox 159, where the pref name is read). The value of each is what
+#: `widget/windows/nsLookAndFeel.cpp` answers (or, for the caret ratio, what the caller's default answers where the
+#: Windows code has no case), the same on every Windows: a constant, never a function of the seed. The GTK build answers
+#: each from the theme the host runs, which a page then reads (the scrollbar it can measure, the caret it can see).
+WINDOWS_LOOK_AND_FEEL = {
+    "ui.scrollArrowStyle": (4097, "widget/windows/nsLookAndFeel.cpp:569-570 + widget/LookAndFeel.h:362,365,370-372", "widget/nsXPLookAndFeel.cpp:105"),
+    "ui.caretAspectRatio": (0, "widget/windows/nsLookAndFeel.cpp:726-744 (no case) + layout/base/nsCaret.cpp:93", "widget/nsXPLookAndFeel.cpp:174"),
+    "ui.scrollButtonLeftMouseButtonAction": (0, "widget/windows/nsLookAndFeel.cpp:515-517", "widget/nsXPLookAndFeel.cpp:106"),
+    "ui.scrollButtonMiddleMouseButtonAction": (3, "widget/windows/nsLookAndFeel.cpp:518-521", "widget/nsXPLookAndFeel.cpp:107"),
+    "ui.scrollButtonRightMouseButtonAction": (3, "widget/windows/nsLookAndFeel.cpp:518-521", "widget/nsXPLookAndFeel.cpp:108"),
+    "ui.scrollbarButtonAutoRepeatBehavior": (0, "widget/windows/nsLookAndFeel.cpp:614-615", "widget/nsXPLookAndFeel.cpp:128"),
+    "ui.allowOverlayScrollbarsOverlap": (0, "widget/windows/nsLookAndFeel.cpp:626-627", "widget/nsXPLookAndFeel.cpp:100"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(WINDOWS_LOOK_AND_FEEL))
+@pytest.mark.parametrize("seed", [1, 42, 20261201])
+def test_a_persona_declares_the_windows_look_and_feel_integer(name, seed):
+    """Each of the seven is in every persona's prefs, as an int (the type LookAndFeel reads: the float table too is read
+    with GetInt), with the value Windows' own code gives, whatever the seed."""
+    value, source, _reader = WINDOWS_LOOK_AND_FEEL[name]
+    prefs = P.translate_profile_to_prefs(generate_profile(seed), timezone="America/New_York")
+    assert name in prefs, "%s is not declared: the build's platform answers it from the host, not from Windows (%s)" % (name, source)
+    assert prefs[name] == value and type(prefs[name]) is int, "%s is %r, Windows gives %r (%s)" % (name, prefs[name], value, source)
+
+
+def test_the_look_and_feel_integers_do_not_vary_with_the_seed():
+    seen = {name: {P.translate_profile_to_prefs(generate_profile(s), timezone="America/New_York").get(name) for s in range(25)}
+            for name in WINDOWS_LOOK_AND_FEEL}
+    assert all(len(values) == 1 for values in seen.values()), seen

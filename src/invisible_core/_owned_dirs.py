@@ -31,8 +31,10 @@ level.
 
 One home for the naming, the lock and the sweep: the profile and the browser's
 temporary directory (``juggler._profile.SessionFiles``), the Xauthority
-directory of a hidden display (``_headless``) and the staging tree of a
-download (``download``) hold and are swept through here.
+directory of a hidden display (``_headless``), the staging tree of a
+download (``download``) and the empty configuration directories of the
+engine's toolkit (``_engine_env.away_from_the_host``) hold and are swept
+through here.
 """
 from __future__ import annotations
 
@@ -171,6 +173,32 @@ def owned_dir(prefix: str) -> str:
         shutil.rmtree(path, ignore_errors=True)
         raise
     return path
+
+
+#: Serialises ``named_dir``: the check of ``_held``, the making and the lock are one step.
+_named_guard = threading.Lock()
+
+
+def named_dir(path) -> bool:
+    """Make ``path`` (and the folders above it) if it is not there and hold it, once per process: the same
+    ``path`` asked again, by any thread, is the directory already held and nothing happens. True when this call
+    made and took it, False when it was already ours. For a directory whose NAME is the thing a later call must
+    find again without remembering it (``owned_dir`` gives a fresh random name each time); the lock rule, the
+    sweep and the removal are the same (``hold_dir``, ``sweep_locked``, ``release_owned_dir``)."""
+    path = os.fspath(path)
+    with _named_guard:
+        with _held_guard:
+            if _key(path) in _held:
+                return False
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        hold_dir(path)
+    return True
+
+
+def remove_owned_dir(path) -> None:
+    """Let go of ``path`` and remove it, whole. Never raises."""
+    release_owned_dir(path)
+    shutil.rmtree(os.fspath(path), ignore_errors=True)
 
 
 def _owner_gone(path: str) -> bool:

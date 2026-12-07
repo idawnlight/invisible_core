@@ -34,11 +34,12 @@ from __future__ import annotations
 
 import itertools
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from invisible_core import SessionLocale, parse_proxy
 from invisible_core._offloop import off_the_loop
-from invisible_core._udp_exit import context_proxy_command, launch_proxy_command
+from invisible_core._udp_exit import (
+    UdpExitCache, UdpVerdict, context_proxy_command, launch_proxy_command)
 
 from invisible_core.juggler import connection
 from invisible_core import write_user_js
@@ -138,7 +139,7 @@ def launch(executable: str, *, prefs: Optional[Dict] = None,
            proxy: Optional[Dict[str, str]] = None,
            ready_timeout: Optional[float] = 60.0,
            udp_stun_servers: Optional[List[str]] = None,
-           udp_exit: Optional[str] = None,
+           udp_exit: Union[str, UdpVerdict, None] = None,
            # The engine's launch line WITHOUT the profile; used only when the core must GENERATE the security state (a changed engine, no cached generation for it).
            # None is invisible's own launch line, `[executable, -headless, -no-remote]`.
            engine_argv: Optional[List[str]] = None) -> "Browser":
@@ -148,9 +149,12 @@ def launch(executable: str, *, prefs: Optional[Dict] = None,
     is measured from, for the session's proxy and for every context proxy it is later given. It is a parameter of
     this Python call alone: nothing of it reaches the browser's environment, argv, prefs or pipe.
 
-    `udp_exit` is the verdict the launch's geo step measured for `proxy` (`SessionGeo.udp_exit`: `coherent`, `no`,
-    `unmeasured`); it is what `Browser.setBrowserProxy` declares as `udp`. The core keeps no memory of it: a launch
-    that composed no session passes none, and the proxy is declared `unmeasured`, never `coherent`.
+    `udp_exit` is the FINAL verdict the launch's geo step measured for `proxy` (`SessionGeo.udp_exit`: `coherent`, `no`,
+    `unmeasured`), or a `UdpVerdict` that is final; it is what `Browser.setBrowserProxy` declares as `udp`. A verdict that
+    is not final refuses the launch (`EngineError`, before the browser starts): the proxy goes to the engine once, with its
+    verdict, never with a promise of one. A launch that composed no session passes none, and the proxy is declared
+    `unmeasured`, never `coherent`. The returned `Browser` keeps a conclusive verdict (`coherent`, `no`) for the life
+    of that browser only, so a context given the same proxy does not measure it again.
 
     `env` is the WHOLE environment the browser gets, or None to inherit this
     process's. ⛔ A given environment is not a patch on top of `os.environ`:
@@ -219,10 +223,14 @@ def launch(executable: str, *, prefs: Optional[Dict] = None,
     # ⛔ A LAUNCH THAT FAILS FROM HERE ON CLOSES THE BROWSER IT STARTED, and
     # takes its files: a `Browser` that never came back is one nobody closes.
     try:
-        return Browser(conn, read_version(executable),
-                       session_seed=session_seed,
-                       motion_budget_s=motion_budget_s, files=files,
-                       layout=layout, udp_stun_servers=udp_stun_servers)
+        browser = Browser(conn, read_version(executable),
+                          session_seed=session_seed,
+                          motion_budget_s=motion_budget_s, files=files,
+                          layout=layout, udp_stun_servers=udp_stun_servers)
+        if proxy:
+            browser.udp_exit_cache.remember(
+                proxy, udp_exit.value if isinstance(udp_exit, UdpVerdict) else udp_exit)
+        return browser
     except BaseException:
         conn.close()
         files.remove()
@@ -281,6 +289,9 @@ class Browser:
         self.conn = conn
         #: Where a context proxy's UDP exit is measured from (the launch's `udp_stun_servers`; None = the defaults).
         self.udp_stun_servers = udp_stun_servers
+        #: The final UDP verdicts this browser has measured, per proxy endpoint: only the first context given a proxy waits
+        #: for its measurement. It is the browser's and dies with it; nothing of it is kept by the core.
+        self.udp_exit_cache = UdpExitCache()
         self.version = version
         #: ⛔ THE SESSION'S SEED, and the reason it lives on the BROWSER rather
         #: than on a module: a process can hold two sessions with two seeds,
@@ -533,8 +544,14 @@ class Browser:
             try:
                 # ⛔ MEASURED BEFORE IT IS SENT: a SOCKS5 proxy's UDP exit travels in this very command (`udp`),
                 # and without it the engine drops the UDP of every SOCKS5 proxy. The STUN servers are the launch's.
+                #
+                # ⛔ IT WAITS FOR THE FINAL VERDICT, and the engine is never told a proxy without one: the measurement
+                # has no deadline of its own (an answer, a refusal, the control connection closing, nICEr's schedule), and
+                # a promise of a verdict sent now and completed later is a hold a page could see. The wait is paid by the
+                # FIRST context given this endpoint in this browser; the later ones reuse the verdict at once.
                 proxy = context_proxy_command(
-                    options["proxy"], getattr(self, "udp_stun_servers", None))
+                    options["proxy"], getattr(self, "udp_stun_servers", None),
+                    getattr(self, "udp_exit_cache", None))
             except ValueError as exc:
                 raise EngineError(
                     "the context proxy cannot be applied: %s" % exc)

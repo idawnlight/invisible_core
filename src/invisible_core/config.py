@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Optional, Union
 from ._fpforge import generate_profile
 from ._geo import prepare_session_geo
 from .session_seed import resolve_session_seed
-from .prefs import compose_session_prefs
+from .prefs import compose_session_prefs, invisible_libraries_prefs
 
 
 def get_default_stealth_prefs(
@@ -53,6 +53,7 @@ def get_default_stealth_prefs(
     virtual_display: bool = False,
     proxy: Optional[Dict[str, str]] = None,
     show_cursor: Optional[bool] = None,
+    invisible_libraries: bool = True,
     udp_stun_servers: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Build a complete ``firefox_user_prefs`` dict for ``firefox.launch()``.
@@ -113,9 +114,12 @@ def get_default_stealth_prefs(
             silently change behaviour for existing integrations; the choice
             between a shared-shape trajectory and no trajectory at all is
             yours, and it is a real one.
-        virtual_display: When True on Windows, apply GPU-disabling prefs
-            to prevent GPU process crashes on virtual desktops without
-            D3D11 backend.
+        virtual_display: Whether the browser will run on the display the core
+            started for headless=True (the Linux Xvfb, the Windows private
+            desktop). This function starts none, so the default is False.
+            When True it declares ``zoom.stealth.display.core_owned`` true. It
+            writes no ``security.sandbox.*`` pref (the hidden desktop is made
+            to fit the browser's own sandbox, see ``_headless``).
         proxy: Optional endpoint dict. A SOCKS endpoint writes the
             ``network.proxy.*`` auth prefs the patched binary reads; an
             HTTP/HTTPS one is Playwright's to apply, so pass it to
@@ -140,11 +144,18 @@ def get_default_stealth_prefs(
             The engine does carry a compiled `false` as the last resort, but
             relying on it would be a second place that knows the answer, and
             the two can then disagree without anything noticing.
+        invisible_libraries: Whether the engine uses the libraries this project
+            rebuilt. True (the default) or False, declared either way as the
+            pref ``zoom.stealth.libraries.enabled``; anything that is not a
+            bool raises ``TypeError``. In this release nothing a page reads
+            depends on it: only the engine's own gtest does.
 
     Returns:
         Dict ready to pass as ``firefox_user_prefs=`` to
         ``playwright.firefox.launch()`` or ``launch_persistent_context()``.
     """
+    # Refused before the seed, the profile or the network are touched.
+    invisible_libraries_prefs(invisible_libraries)
     resolved_seed = resolve_session_seed(seed)
     # No `fixed_gpu_class=`: it used to be passed here as
     # `forced_gpu_class(resolved_seed)`, which restated what `generate_profile`
@@ -174,6 +185,7 @@ def get_default_stealth_prefs(
         proxy=proxy,
         humanize=humanize,
         show_cursor=show_cursor,
+        invisible_libraries=invisible_libraries,
     ).prefs
 
 

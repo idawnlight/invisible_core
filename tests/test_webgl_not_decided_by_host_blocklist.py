@@ -16,10 +16,7 @@ import sys
 import pytest
 
 from invisible_core._fpforge import generate_profile
-from invisible_core.prefs import (
-    _WIN_VIRT_DESKTOP_WORKAROUNDS,
-    translate_profile_to_prefs,
-)
+from invisible_core.prefs import translate_profile_to_prefs
 
 pytestmark = pytest.mark.unit
 
@@ -43,6 +40,10 @@ def test_webgl_is_declared_ok_on_every_host(monkeypatch, platform, virtual_displ
     assert "gfx.blacklist.webgl.angle" not in prefs
 
 
-def test_no_platform_table_brings_them_back():
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_a_hidden_desktop_does_not_bring_them_back(monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    prefs = translate_profile_to_prefs(generate_profile(seed=1), timezone="America/New_York",
+                                       virtual_display=True)
     for name in ("webgl.force-enabled", "gfx.blacklist.webgl.angle"):
-        assert name not in _WIN_VIRT_DESKTOP_WORKAROUNDS
+        assert name not in prefs

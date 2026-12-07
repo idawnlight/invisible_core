@@ -118,16 +118,31 @@ class ScreenProfile:
         return frame
 
     @property
-    def avail_device_width(self) -> int:
-        """The work area's width in device pixels: the whole panel."""
+    def device_width(self) -> int:
+        """The screen's width in device pixels: the whole panel."""
         return self.width
 
     @property
+    def device_height(self) -> int:
+        """The screen's height in device pixels: the whole panel."""
+        return self.height
+
+    @property
+    def taskbar_device(self) -> int:
+        """The taskbar's height in device pixels: 48 CSS at every scale
+        (measured on retail 151), so 60 device pixels at 125%."""
+        return int(self.taskbar_px * self.dpr + 0.5)
+
+    @property
+    def avail_device_width(self) -> int:
+        """The work area's width in device pixels: the whole screen."""
+        return self.device_width
+
+    @property
     def avail_device_height(self) -> int:
-        """The work area's height in device pixels: the panel minus the
-        taskbar, which is 48 CSS at every scale (measured on retail 151), so
-        60 device pixels at 125%."""
-        return self.height - int(self.taskbar_px * self.dpr + 0.5)
+        """The work area's height in device pixels: the screen minus the
+        taskbar."""
+        return self.device_height - self.taskbar_device
 
     @property
     def css_avail_height(self) -> int:
@@ -760,6 +775,11 @@ BRANDING = "official"
 #: 2026-08-09; the engine keeps the same rows compiled in as the floor for a
 #: browser launched without this package.
 GENERICS = chr(10).join([
+    # Windows Firefox's own default family: gfxDWriteFontList::GetDefaultFontForPlatform
+    # tries Arial first (gfx/thebes/gfxDWriteFontList.cpp:1017-1022 in Firefox 159), the same
+    # on every Windows machine, so a constant and not a sampled field. The engine on
+    # Windows reads only the four CSS generics and ignores this row.
+    "-moz-default||Arial",
     "cursive||Comic Sans MS",
     "serif|x-math|Cambria Math",
     "sans-serif|ja|Yu Gothic UI",

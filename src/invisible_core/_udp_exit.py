@@ -10,11 +10,34 @@ PROXY DECLARATION on the pipe: the optional field ``udp`` of ``Browser.setBrowse
     ``coherent``    a STUN Binding response came back through the relay and its mapped address IS the TCP exit
     ``no``          the proxy refused UDP (ASSOCIATE refused, or the method refused), or the UDP leaves from
                     ANOTHER address
-    ``unmeasured``  no response within the budget, or an error before the answer
+    ``unmeasured``  the schedule of the exchange ended with no response, the control connection closed, or an error
+                    before the answer
     (absent)        not a SOCKS5 proxy: nothing measured. The engine reads absent as ``no``
 
 The engine acts on ``coherent`` only; ``no`` and ``unmeasured`` are both "a router that drops UDP". The distinction is
-reported, not acted on: a silence is not a refusal.
+reported, not acted on: a silence is not a refusal. Only these three values (or none) are ever declared: a proxy goes to
+the engine with its FINAL verdict, never with a promise of one (a page could see the hold).
+
+NO DEADLINE OF OUR OWN
+----------------------
+A page must see a server-reflexive candidate or not depending on the proxy, never on the speed of the host that
+measured it. Until 70.83.0 the measurement had a wall-clock budget of three seconds of its own: a host that took longer
+to reach the proxy (a loaded runner, a slow first connection) read the same proxy as ``unmeasured`` and the page saw no
+srflx. Now the exchange ends only by one of
+
+* an answer (a Binding success: ``coherent`` or ``no``),
+* a refusal (ASSOCIATE or the method refused: ``no``),
+* the control connection closing (the association dies with it: ``unmeasured``),
+* the schedule of nICEr, the STUN client of the engine (:func:`nicer_schedule`: the time Firefox itself gives a STUN
+  server, 11.1 s): no response by then is the answer Firefox itself would get (``unmeasured``).
+
+The verdict is an object (:class:`UdpVerdict`) that is final or not yet. WHAT A PAGE CAN SEE NEVER DEPENDS ON THE WAIT:
+a launch (``prepare_session_geo``) and a context given a proxy (``Browser.new_context``) wait for the final value and
+only then send the proxy, with it, to the engine. There is no value for "still running" on the pipe and no command that
+completes a declaration later. A launch handed a verdict that is not final refuses (:func:`launch_proxy_command`).
+
+Within one browser the final verdict of a proxy endpoint is kept (:class:`UdpExitCache`, held by the ``Browser``, gone
+with it): only the first context with that proxy pays the wait.
 
 The measurement is pure sockets (no third-party code), and it never resolves a name on the host: the STUN servers
 are IP LITERALS. (The proxy itself is reached the way the TCP discovery reaches it.) The credentials are used on the
@@ -28,13 +51,14 @@ TCP connect to the proxy, the greeting (method 0x02 offered with the credentials
 ATYP 0x01, IPv4, port) and sent to the relay. The control connection stays open for the whole exchange: the
 association dies with it.
 
-RETRANSMISSION is ICE's: at 0, 500 and 1000 ms, the same transaction id each time, so a lost first datagram still
-gives ``coherent``. EVERY transmission goes to BOTH servers, and not alternately: alternating would give each server
-two transmissions at best and a dead server would cost a round; sending to both costs six tiny datagrams and gives
-each transmission two independent chances (a server down, a datagram lost, one anycast site slow). The transaction id
-is per server and constant across retransmissions, so a reply says which server it came from and a duplicate is
-harmless. The whole exchange (connect, handshake, ASSOCIATE, the three rounds, the wait for the last) is bounded by
-:data:`BUDGET`, three seconds.
+RETRANSMISSION is nICEr's (:func:`nicer_schedule`): at 0, 100, 300, 700, 1500, 3100 and 6300 ms, the same transaction
+id each time, so a lost first datagram still gives ``coherent``. EVERY transmission goes to BOTH servers, and not
+alternately: alternating would give each server fewer transmissions and a dead server would cost a round; sending to
+both gives each transmission two independent chances (a server down, a datagram lost, one anycast site slow). The
+transaction id is per server and constant across retransmissions, so a reply says which server it came from and a
+duplicate is harmless. The clock of the schedule starts with the exchange, connect and handshake included: what is due
+while the association is not made goes out ONCE when it is (the engine holds its datagrams the same way). The exchange
+ends at the end of nICEr's schedule, 11.1 s after it began, if nothing ended it before.
 
 The comparison is on the address after ``ipaddress`` normalisation. IPv4 STUN only: when the TCP exit is IPv6 the
 mapped IPv4 address differs from it and the answer is ``no`` (an IPv4-mapped IPv6 result never equals either).
@@ -50,14 +74,16 @@ to the browser's environment, argv, prefs or pipe.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import os
+import select
 import socket
 import struct
 import threading
 import time
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 from ._proxy import UDP_EXIT_VALUES, ProxyEndpoint, parse_proxy
 
@@ -71,16 +97,50 @@ log = logging.getLogger(__name__)
 #: ``unmeasured``, never a wrong ``coherent``.
 DEFAULT_STUN_SERVERS: Tuple[str, ...] = ("141.101.90.1:3478", "162.159.207.1:3478")
 
-#: The whole measurement is bounded by this, in seconds.
-BUDGET = 3.0
-#: When each round of the request is sent, in seconds from the first: ICE's 0, 500 and 1000 ms.
-SCHEDULE: Tuple[float, ...] = (0.0, 0.5, 1.0)
+# ── the schedule: nICEr's, not ours ─────────────────────────────────────────
+#: The STUN client of the engine (nICEr, `stun_client_ctx.cpp`, read at engine commit 2f8d1d70a7) retransmits a Binding
+#: request on a timer that starts at ``rto_ms`` (100: the registry key of the retransmission timeout is never set) and
+#: is multiplied by ``retransmission_backoff_factor`` (2.0) after every transmission, up to ``maximum_transmits`` (7:
+#: `mStunClientMaxTransmits` in `nricectx.h`, the default of the pref); after the last transmission it waits another
+#: ``maximum_transmits_timeout_ms`` (16 * rto) and gives up (`NR_STUN_CLIENT_STATE_TIMED_OUT`). The four numbers are
+#: copied from there, with their names; a change of those lines of the engine is a change of these.
+NICER_RTO_MS = 100
+NICER_BACKOFF = 2.0
+NICER_MAX_TRANSMITS = 7
+NICER_FINAL_FACTOR = 16
+
+
+def nicer_schedule(rto_ms: float = NICER_RTO_MS, backoff: float = NICER_BACKOFF,
+                   max_transmits: int = NICER_MAX_TRANSMITS,
+                   final_factor: float = NICER_FINAL_FACTOR) -> Tuple[Tuple[float, ...], float]:
+    """When nICEr transmits a Binding request and when it gives up, in seconds from the first transmission: the timer
+    of `nr_stun_client_send_request` after each transmission and the check of `nr_stun_client_timer_expired_cb`, as is."""
+    sends = [0.0]
+    elapsed_ms = 0.0
+    timeout_ms = 0.0
+    for sent in range(1, max_transmits + 1):
+        if sent >= max_transmits:
+            timeout_ms += final_factor * rto_ms          # the final timeout, after the last transmission
+        elif timeout_ms:
+            timeout_ms *= backoff                        # exponential backoff
+        else:
+            timeout_ms = rto_ms                          # the initial timeout
+        elapsed_ms += timeout_ms
+        if sent < max_transmits:
+            sends.append(round(elapsed_ms / 1000.0, 6))
+    return tuple(sends), round(elapsed_ms / 1000.0, 6)
+
+
+#: When each round of the request is sent, in seconds from the start of the exchange, and when the exchange ends.
+SCHEDULE, END = nicer_schedule()
 
 COHERENT = "coherent"
 NO = "no"
 UNMEASURED = "unmeasured"
 #: The values of the ``udp`` field.
 VALUES = UDP_EXIT_VALUES
+#: The final ones: what a verdict becomes (every value the field may carry).
+FINAL_VALUES = UDP_EXIT_VALUES
 
 _MAGIC = b"\x21\x12\xa4\x42"
 _BINDING_REQUEST = b"\x00\x01\x00\x00" + _MAGIC
@@ -134,18 +194,27 @@ class UdpProbe(NamedTuple):
     """What the exchange saw, before it is compared with the TCP exit.
 
     ``outcome``: ``mapped`` (a response; ``ip`` is its mapped address), ``refused`` (ASSOCIATE or the method
-    refused), ``silent`` (the budget ended with no response) or ``error``."""
+    refused), ``silent`` (the end of the schedule came with no response), ``closed`` (the proxy closed the control
+    connection: the association is over) or ``error``."""
 
     outcome: str
     ip: Optional[str] = None
 
 
+def _monotonic() -> float:
+    """The clock of the exchange: one name, so that a test can move it."""
+    return time.monotonic()
+
+
 class _Budget:
+    """The end of the exchange: ``seconds`` after it began (the end of nICEr's schedule, see :data:`END`)."""
+
     def __init__(self, seconds: float) -> None:
-        self.end = time.monotonic() + seconds
+        self.start = _monotonic()
+        self.end = self.start + seconds
 
     def left(self) -> float:
-        return self.end - time.monotonic()
+        return self.end - _monotonic()
 
 
 def _read(sock: socket.socket, n: int, budget: _Budget) -> bytes:
@@ -153,7 +222,7 @@ def _read(sock: socket.socket, n: int, budget: _Budget) -> bytes:
     while len(data) < n:
         left = budget.left()
         if left <= 0:
-            raise TimeoutError("budget")
+            raise TimeoutError("end of the schedule")
         sock.settimeout(left)
         chunk = sock.recv(n - len(data))
         if not chunk:
@@ -259,10 +328,14 @@ def _parse_reply(datagram: bytes, transaction_ids: Dict[bytes, Server]) -> Optio
     return xor_mapped or mapped
 
 
-def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: float,
-                   schedule: Sequence[float]) -> UdpProbe:
-    """The exchange, for a SOCKS5 endpoint. Never raises: whatever goes wrong is an outcome."""
-    clock = _Budget(budget)
+def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: Optional[float] = None,
+                   schedule: Optional[Sequence[float]] = None) -> UdpProbe:
+    """The exchange, for a SOCKS5 endpoint. Never raises: whatever goes wrong is an outcome.
+
+    It ends by an answer, a refusal, the control connection closing, or the end of the schedule (``budget`` seconds
+    after it began: :data:`END`, nICEr's, unless a test gives a shorter one with its own ``schedule``)."""
+    schedule = SCHEDULE if schedule is None else tuple(schedule)
+    clock = _Budget(END if budget is None else budget)
     ctl: Optional[socket.socket] = None
     udp: Optional[socket.socket] = None
     try:
@@ -275,31 +348,47 @@ def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: f
         for transaction_id, (host, port) in transaction_ids.items():
             requests.append(b"\x00\x00\x00\x01" + socket.inet_aton(host) + struct.pack("!H", port)
                             + _BINDING_REQUEST + transaction_id)
-        first = time.monotonic()
         sent = 0
         while True:
-            now = time.monotonic()
+            elapsed = _monotonic() - clock.start
             left = clock.left()
             if left <= 0:
                 return UdpProbe("silent")
-            if sent < len(schedule) and now >= first + schedule[sent]:
+            # What is due is sent ONCE, however many rounds of the schedule it covers: the rounds that fell due while
+            # the association was being made are the same request, and the engine holds them as one.
+            due = sum(1 for at in schedule if at <= elapsed)
+            if due > sent:
                 for request in requests:
                     udp.sendto(request, relay)
-                sent += 1
+                sent = due
                 continue
-            wake = min(left, (first + schedule[sent] - now) if sent < len(schedule) else left)
-            udp.settimeout(max(wake, 0.001))
-            try:
-                datagram, _source = udp.recvfrom(65535)
-            except (socket.timeout, BlockingIOError, ConnectionResetError):
-                continue   # (Windows reports an ICMP port-unreachable of an earlier send as a reset)
-            address = _parse_reply(datagram, transaction_ids)
-            if address is not None:
-                return UdpProbe("mapped", address)
+            wake = min(left, (schedule[sent] - elapsed) if sent < len(schedule) else left)
+            ready, _, _ = select.select([udp, ctl], [], [], max(wake, 0.001))
+            if udp in ready:
+                try:
+                    datagram, _source = udp.recvfrom(65535)
+                except (socket.timeout, BlockingIOError, ConnectionResetError):
+                    continue   # (Windows reports an ICMP port-unreachable of an earlier send as a reset)
+                address = _parse_reply(datagram, transaction_ids)
+                if address is not None:
+                    return UdpProbe("mapped", address)
+            if ctl in ready:
+                # The control connection is readable: the proxy closed it (the association dies with it), or said
+                # something nobody reads. An answer that came in the same instant was taken above.
+                try:
+                    ctl.settimeout(0.001)
+                    if not ctl.recv(1024):
+                        return UdpProbe("closed")
+                except (BlockingIOError, socket.timeout):
+                    pass
+                except OSError:
+                    return UdpProbe("closed")
     except _Refused:
         return UdpProbe("refused")
     except TimeoutError:
         return UdpProbe("silent")
+    except ConnectionError:
+        return UdpProbe("closed")    # the proxy closed the control connection before the association was made
     except Exception as exc:  # noqa: BLE001 - an outcome, not a crash; the TYPE only: no text that could carry a secret
         log.debug("the UDP exit could not be measured: %s", type(exc).__name__)
         return UdpProbe("error")
@@ -336,43 +425,111 @@ def _endpoint_to_measure(proxy: Optional[Dict[str, Any]]) -> Optional[ProxyEndpo
     return endpoint if endpoint is not None and endpoint.type == "socks" else None
 
 
+class UdpVerdict:
+    """The UDP exit of a proxy: not final until the exchange ends, then one of :data:`FINAL_VALUES`, for good.
+    Thread-safe.
+
+    It is never declared while it is not final: whoever sends a proxy to the engine waits for it (:meth:`wait`) first,
+    so what a page sees never depends on how fast the host got there."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._value: Optional[str] = None
+
+    @property
+    def value(self) -> Optional[str]:
+        """The final value, or None while the exchange runs."""
+        return self._value
+
+    @property
+    def final(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self, timeout: Optional[float] = None) -> Optional[str]:
+        """Block until the verdict is final (``timeout`` is the CALLER's, for a test or a client that gives up; the
+        exchange itself has none); the final value, or None if the caller's timeout ended first."""
+        self._done.wait(timeout)
+        return self._value
+
+    def finish(self, value: str) -> None:
+        """Make the verdict final (once: a second call changes nothing)."""
+        if value not in FINAL_VALUES:
+            raise ValueError("a verdict ends as one of %r, not %r" % (FINAL_VALUES, value))
+        with self._lock:
+            if self._done.is_set():
+                return
+            self._value = value
+            self._done.set()
+
+    def __repr__(self) -> str:
+        return "UdpVerdict(%s)" % (self._value or "not final")
+
+
 def measure_udp_exit(proxy: Optional[Dict[str, Any]], tcp_exit_ip: Optional[str], *,
-                     udp_stun_servers: Optional[Sequence[Any]] = None, budget: float = BUDGET,
+                     udp_stun_servers: Optional[Sequence[Any]] = None, budget: Optional[float] = None,
                      schedule: Optional[Sequence[float]] = None) -> Optional[str]:
     """``coherent`` / ``no`` / ``unmeasured`` for a SOCKS5 ``proxy`` (``{"server", "username", "password"}``) whose
     TCP exit is ``tcp_exit_ip``; None for any other proxy (nothing is measured and no field is declared).
 
-    ``udp_stun_servers`` (``"ip:port"`` IPv4 literals) defaults to :data:`DEFAULT_STUN_SERVERS`; ``budget`` and ``schedule``
-    default to :data:`BUDGET` and :data:`SCHEDULE`. Blocks for at most ``budget`` seconds."""
+    ``udp_stun_servers`` (``"ip:port"`` IPv4 literals) defaults to :data:`DEFAULT_STUN_SERVERS`. ``schedule`` and
+    ``budget`` default to nICEr's (:data:`SCHEDULE`, :data:`END`): they are for a test that wants a shorter exchange.
+    Blocks until the exchange ends."""
     servers = stun_servers(udp_stun_servers)
     endpoint = _endpoint_to_measure(proxy)
     if endpoint is None:
         return None
-    probe = probe_udp_exit(endpoint, servers, budget, SCHEDULE if schedule is None else schedule)
+    probe = probe_udp_exit(endpoint, servers, budget, schedule)
     verdict = judge(probe, tcp_exit_ip)
     log.debug("the UDP exit through the proxy: %s", verdict)
     return verdict
 
 
 class PendingMeasurement:
-    """A measurement running beside the TCP discovery. :meth:`result` joins it and judges it."""
+    """A measurement running beside the TCP discovery. :meth:`verdict_for` gives the verdict once the TCP exit is
+    known; :meth:`result` is that verdict, waited for."""
 
-    def __init__(self, endpoint: ProxyEndpoint, servers: Sequence[Server], budget: float,
-                 schedule: Sequence[float]) -> None:
-        self._budget = budget
-        self._probe = UdpProbe("error")
-        self._thread = threading.Thread(target=self._run, args=(endpoint, tuple(servers), budget, tuple(schedule)),
+    def __init__(self, endpoint: ProxyEndpoint, servers: Sequence[Server], budget: Optional[float] = None,
+                 schedule: Optional[Sequence[float]] = None) -> None:
+        self._lock = threading.Lock()
+        self._probe: Optional[UdpProbe] = None
+        self._verdicts: List[Tuple[UdpVerdict, Optional[str]]] = []
+        self._thread = threading.Thread(target=self._run, args=(endpoint, tuple(servers), budget, schedule),
                                         name="invisible-udp-exit", daemon=True)
         self._thread.start()
 
     def _run(self, endpoint, servers, budget, schedule) -> None:
-        self._probe = probe_udp_exit(endpoint, servers, budget, schedule)
+        try:
+            probe = probe_udp_exit(endpoint, servers, budget, schedule)
+        except BaseException:  # noqa: BLE001 - a verdict that never ends would hold a launch for good
+            probe = UdpProbe("error")
+        with self._lock:
+            self._probe = probe
+            waiting, self._verdicts = self._verdicts, []
+        for verdict, tcp_exit_ip in waiting:
+            self._settle(verdict, probe, tcp_exit_ip)
+
+    @staticmethod
+    def _settle(verdict: UdpVerdict, probe: UdpProbe, tcp_exit_ip: Optional[str]) -> None:
+        final = judge(probe, tcp_exit_ip)
+        log.debug("the UDP exit through the proxy: %s", final)
+        verdict.finish(final)
+
+    def verdict_for(self, tcp_exit_ip: Optional[str]) -> UdpVerdict:
+        """The verdict for a proxy whose TCP exit is ``tcp_exit_ip`` (None: not known). Never waits."""
+        verdict = UdpVerdict()
+        with self._lock:
+            probe = self._probe
+            if probe is None:
+                self._verdicts.append((verdict, tcp_exit_ip))
+        if probe is not None:
+            self._settle(verdict, probe, tcp_exit_ip)
+        return verdict
 
     def result(self, tcp_exit_ip: Optional[str]) -> str:
-        self._thread.join(self._budget + 1.0)
-        verdict = judge(self._probe, tcp_exit_ip) if not self._thread.is_alive() else UNMEASURED
-        log.debug("the UDP exit through the proxy: %s", verdict)
-        return verdict
+        """The final value. Waits for the exchange to end: it ends by itself (an answer, a refusal, the control
+        connection closing, the end of nICEr's schedule)."""
+        return self.verdict_for(tcp_exit_ip).wait()
 
 
 def start_measurement(proxy: Optional[Dict[str, Any]],
@@ -383,22 +540,18 @@ def start_measurement(proxy: Optional[Dict[str, Any]],
     endpoint = _endpoint_to_measure(proxy)
     if endpoint is None:
         return None
-    return PendingMeasurement(endpoint, servers, BUDGET, SCHEDULE)
+    return PendingMeasurement(endpoint, servers)
 
 
 # ── what a context's proxy costs ────────────────────────────────────────────
-def measure_proxy_udp(proxy: Optional[Dict[str, Any]],
-                      udp_stun_servers: Optional[Sequence[Any]] = None) -> Optional[str]:
-    """The ``udp`` field to declare for ``proxy``, discovering what it needs: the TCP exit through the proxy (the
-    core's own discovery) and, beside it, the UDP exit. None for a proxy that is not SOCKS5.
-
-    ⛔ NOTHING IS KEPT: every call measures, so a cost is a call that can be seen. For a proxy given to a context
-    (``new_context(proxy=...)``): called BEFORE ``Browser.setContextProxy`` is sent. It costs the TCP discovery (one
-    to three round trips through the proxy) with the UDP measurement beside it, so about the time of the longer of
-    the two, every time."""
+def _measured(proxy: Optional[Dict[str, Any]],
+              udp_stun_servers: Optional[Sequence[Any]]) -> Tuple[Optional[str], bool]:
+    """``(final value, conclusive)`` for ``proxy``, waiting for the exchange to end. ``conclusive`` is False when the TCP
+    exit could not be discovered: the value is then ``unmeasured`` because nothing could be compared, which says
+    nothing of the proxy's UDP, and no cache keeps it."""
     servers = stun_servers(udp_stun_servers)
     if _endpoint_to_measure(proxy) is None:
-        return None
+        return None, False
     from . import _geo
     pending = start_measurement(proxy, servers)
     exit_ip: Optional[str] = None
@@ -406,7 +559,76 @@ def measure_proxy_udp(proxy: Optional[Dict[str, Any]],
         exit_ip = _geo.discover_egress_ip(proxy)
     except Exception:  # noqa: BLE001 - without the TCP exit nothing can be compared: unmeasured
         exit_ip = None
-    return pending.result(exit_ip) if pending is not None else None
+    return pending.result(exit_ip), exit_ip is not None
+
+
+def measure_proxy_udp(proxy: Optional[Dict[str, Any]],
+                      udp_stun_servers: Optional[Sequence[Any]] = None) -> Optional[str]:
+    """The FINAL ``udp`` field for ``proxy``, discovering what it needs: the TCP exit through the proxy (the core's own
+    discovery, which has its own limits) and, beside it, the UDP exit, which has none. It returns when the exchange has
+    ended: at most nICEr's schedule after the TCP exit is known. None for a proxy that is not SOCKS5.
+
+    This is where the wait lives. Called BEFORE ``Browser.setContextProxy`` is sent, so the engine is never told a
+    proxy without its verdict. Nothing is kept here: a :class:`UdpExitCache` is what a browser keeps."""
+    return _measured(proxy, udp_stun_servers)[0]
+
+
+class UdpExitCache:
+    """The final verdicts a browser has measured, per proxy endpoint, for the life of that browser.
+
+    The ``Browser`` holds one and it dies with it: the core keeps no memory of a verdict between two launches (the
+    state is an object a browser owns, never a module's). The key is the endpoint's scheme, host and port and the
+    IDENTITY of its credentials (a digest: the secret itself is never a key, a log line or a repr). Only a verdict that
+    compared a TCP exit is kept (:func:`_measured`). Two contexts given the same endpoint at the same time run ONE
+    measurement: the second waits for the first and reuses its value."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: Dict[Tuple[Any, ...], str] = {}
+        self._flights: Dict[Tuple[Any, ...], threading.Lock] = {}
+
+    @staticmethod
+    def key(proxy: Optional[Dict[str, Any]]) -> Optional[Tuple[Any, ...]]:
+        """``(scheme, host, port, credentials digest)`` of a SOCKS5 ``proxy``; None for any other."""
+        endpoint = _endpoint_to_measure(proxy)
+        if endpoint is None:
+            return None
+        identity = hashlib.sha256(
+            endpoint.username.encode("utf-8") + b"\x00" + endpoint.password.encode("utf-8")).hexdigest()
+        return (endpoint.type, endpoint.host, endpoint.port, identity)
+
+    def remember(self, proxy: Optional[Dict[str, Any]], value: Optional[str]) -> None:
+        """Keep a CONCLUSIVE final value measured elsewhere (the launch's geo step: ``coherent`` or ``no``)."""
+        key = self.key(proxy)
+        if key is not None and value in (COHERENT, NO):
+            with self._lock:
+                self._values.setdefault(key, value)
+
+    def final_for(self, proxy: Optional[Dict[str, Any]],
+                  udp_stun_servers: Optional[Sequence[Any]] = None) -> Optional[str]:
+        """The final value for ``proxy``: the kept one at once, else measured (waiting for the end of the exchange) and
+        kept. None for a proxy that is not SOCKS5."""
+        key = self.key(proxy)
+        if key is None:
+            return None
+        with self._lock:
+            value = self._values.get(key)
+            if value is not None:
+                return value
+            flight = self._flights.setdefault(key, threading.Lock())
+        with flight:
+            with self._lock:
+                value = self._values.get(key)
+            if value is not None:
+                return value
+            value, conclusive = _measured(proxy, udp_stun_servers)
+            if value is not None and conclusive:
+                with self._lock:
+                    self._values[key] = value
+            return value
+
+    def __repr__(self) -> str:
+        return "UdpExitCache(%d endpoints)" % len(self._values)
 
 
 def _command(proxy: Dict[str, Any], udp: Any) -> Optional[Dict[str, Any]]:
@@ -420,26 +642,48 @@ def _command(proxy: Dict[str, Any], udp: Any) -> Optional[Dict[str, Any]]:
     return endpoint.as_engine_command()
 
 
-def context_proxy_command(proxy: Dict[str, Any],
-                          udp_stun_servers: Optional[Sequence[Any]] = None) -> Optional[Dict[str, Any]]:
+def context_proxy_command(proxy: Dict[str, Any], udp_stun_servers: Optional[Sequence[Any]] = None,
+                          cache: Optional[UdpExitCache] = None) -> Optional[Dict[str, Any]]:
     """The params of ``Browser.setContextProxy`` (without the context id) for ``proxy``: the proxy as
-    ``parse_proxy(...).as_engine_command()`` renders it, and for a SOCKS5 one the ``udp`` MEASURED now by
-    :func:`measure_proxy_udp` (``unmeasured`` when the measurement could not run). Call it BEFORE the command is sent.
-    Whatever the caller wrote under ``udp`` is not read. ValueError for a proxy that cannot be read."""
+    ``parse_proxy(...).as_engine_command()`` renders it, and for a SOCKS5 one the FINAL ``udp`` (``unmeasured`` when the
+    measurement could not run). It waits for the exchange to end, so the command is never sent before its verdict; with
+    the browser's ``cache`` only the first context with an endpoint waits. Call it BEFORE the command is sent. Whatever
+    the caller wrote under ``udp`` is not read. ValueError for a proxy that cannot be read."""
     endpoint = parse_proxy(proxy)
     if endpoint is None or endpoint.type != "socks":
         return _command(proxy, None)
-    return _command(proxy, measure_proxy_udp(proxy, udp_stun_servers) or UNMEASURED)
+    if cache is not None:
+        value = cache.final_for(proxy, udp_stun_servers)
+    else:
+        value = measure_proxy_udp(proxy, udp_stun_servers)
+    return _command(proxy, value or UNMEASURED)
 
 
-def launch_proxy_command(proxy: Dict[str, Any], *, udp_exit: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def launch_proxy_command(proxy: Dict[str, Any], *,
+                         udp_exit: Union[str, UdpVerdict, None] = None) -> Optional[Dict[str, Any]]:
     """The params of ``Browser.setBrowserProxy`` for ``proxy``, WITHOUT touching the network.
 
-    The measurement belongs to the launch's geo step (``prepare_session_geo``, beside the TCP discovery): its verdict
-    (``SessionGeo.udp_exit``) is the ``udp_exit`` argument, handed here by whoever launches. ``unmeasured`` when none
-    is given (a client that composed no session): never ``coherent`` without a measurement. Whatever the caller wrote
-    under ``udp`` is not read."""
+    The measurement belongs to the launch's geo step (``prepare_session_geo``, beside the TCP discovery, which waits for
+    it): its FINAL verdict (``SessionGeo.udp_exit``) is the ``udp_exit`` argument, handed here by whoever launches; a
+    :class:`UdpVerdict` is accepted when it is final. A verdict that is not final, or a value that is not one of
+    :data:`VALUES`, refuses with a ValueError: the proxy is declared once, with its verdict, never with a promise of
+    one. ``unmeasured`` when none is given (a client that composed no session): never ``coherent`` without a
+    measurement. Whatever the caller wrote under ``udp`` is not read."""
     endpoint = parse_proxy(proxy)
     if endpoint is None or endpoint.type != "socks":
         return _command(proxy, None)
+    if isinstance(udp_exit, UdpVerdict):
+        if not udp_exit.final:
+            raise ValueError(
+                "launch: the UDP verdict handed with the proxy is not final, the exchange is still running. A proxy "
+                "is declared to the engine once, with its final verdict (%s): a page could see a hold otherwise. "
+                "Wait for it before launching (UdpVerdict.wait()), or pass SessionGeo.udp_exit, which "
+                "prepare_session_geo returns final. Rule: the proxy is declared with a final UDP verdict."
+                % ", ".join(FINAL_VALUES))
+        udp_exit = udp_exit.value
+    if udp_exit is not None and udp_exit not in VALUES:
+        raise ValueError(
+            "launch: udp_exit=%r is not a verdict. The proxy's UDP exit is declared as one of %s, measured by "
+            "prepare_session_geo (SessionGeo.udp_exit); pass that or nothing. Rule: the proxy is declared with a "
+            "final UDP verdict." % (udp_exit, ", ".join(VALUES)))
     return _command(proxy, udp_exit or UNMEASURED)
