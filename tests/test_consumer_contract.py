@@ -123,7 +123,7 @@ CONTRACT = {
     },
     "invisible_core.download": {
         "cache_root", "ensure_binary",
-        "engine_root",
+        "engine_root", "file_lock",
         "iter_cached_engines",
     },
     "invisible_core.jar": {

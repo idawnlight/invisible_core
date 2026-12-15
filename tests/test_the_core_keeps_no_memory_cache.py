@@ -40,6 +40,8 @@ EXCEPTIONS: Dict[str, str] = {
     "_geo:_egress_lock": "the lock of the flight above",
     "_owned_dirs:_held": "the locks this process holds on the directories it made, until it removes them: the thing the sweep must not take, state and not a memo",
     "_owned_dirs:_held_guard": "the lock of the table above",
+    "_owned_dirs:_file_locks": "per-path threading locks serializing concurrent installers in this process: synchronization state, not a memo",
+    "_owned_dirs:_file_locks_guard": "the lock guarding _file_locks",
     "pin:_REPAIR_ATTEMPTED": "a guard against repairing the same pin twice in a row; it holds no value a caller reads",
     "process:_registry": "the live children of this process, the thing the reaper has to end: state, not a memo",
     "process:_registry_lock": "the lock of the registry above",

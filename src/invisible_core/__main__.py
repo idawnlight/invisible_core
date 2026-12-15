@@ -355,7 +355,34 @@ def _interpreter_notes() -> List[str]:
 #  Repair
 # ─────────────────────────────────────────────────────────────────────────
 
-def _repair_engine(seal) -> int:
+def _check_omni_deep(tree_dir: Path, entry_name: str, seal) -> tuple[str, bool | None]:
+    """Hash omni.ja against the active seal's asset digest.
+
+    Returns ``(message, passed)`` where ``passed`` is ``True`` on digest match,
+    ``False`` on missing file or content mismatch, and ``None`` when this leg
+    carries no omni.ja digest to verify.
+    """
+    from .download import _sha256_file
+    omni = resource_root(tree_dir / entry_name) / "omni.ja"
+    try:
+        asset = seal.asset_for(sys.platform, __import__("platform").machine())
+    except NotImplementedError:
+        asset = None
+    if asset is None:
+        return ("NOT CHECKED (the seal has no asset for this platform)", None)
+    if not asset.omni_sha256:
+        # An absent digest is not a passed check: say which it is.
+        return ("NOT CHECKED (this leg ships no omni.ja, so the seal has "
+                "no payload digest for it)", None)
+    if not omni.exists():
+        return ("MISSING (the seal records a digest for this leg)", False)
+    got = _sha256_file(omni)
+    if got.lower() == asset.omni_sha256.lower():
+        return ("OK", True)
+    return ("CONTENT MISMATCH", False)
+
+
+def _repair_engine(seal, *, deep: bool = False) -> int:
     """Clear the sealed tag and re-download it. ONE attempt, then report.
 
     Only the tree the seal names is touched. Other tags in the cache belong to
@@ -389,6 +416,14 @@ def _repair_engine(seal) -> int:
         print(f"  the repair ran but the engine still reports: {detail}")
         print("  Not retrying. Report this with the lines above.")
         return 1
+    if deep:
+        from .download import cache_dir_for_seal
+        msg, passed = _check_omni_deep(cache_dir_for_seal(seal), entry.name, seal)
+        print(f"    omni.ja {msg}")
+        if passed is False:
+            print(f"  the repair ran but deep check still reports: omni.ja {msg}")
+            print("  Not retrying. Report this with the lines above.")
+            return 1
     print(f"  engine repaired: {entry}")
     return 0
 
@@ -439,23 +474,12 @@ def _cmd_doctor(a) -> int:
         for p in probs:
             print(f"      {p}")
         if a.deep and not probs:
-            from .download import _sha256_file
-            omni = resource_root(d / ident.entry.name) / "omni.ja"
-            try:
-                asset = seal.asset_for(sys.platform, __import__("platform").machine())
-            except NotImplementedError:
-                asset = None
-            if asset is None:
-                print("      omni.ja NOT CHECKED (the seal has no asset for this platform)")
-            elif not asset.omni_sha256:
-                # An absent digest is not a passed check: say which it is.
-                print("      omni.ja NOT CHECKED (this leg ships no omni.ja, so the seal has "
-                      "no payload digest for it)")
-            elif not omni.exists():
-                print("      omni.ja MISSING (the seal records a digest for this leg)")
-            else:
-                got = _sha256_file(omni)
-                print(f"      omni.ja {'OK' if got.lower() == asset.omni_sha256.lower() else 'CONTENT MISMATCH'}")
+            from .download import cache_dir_for_seal
+            expected_dir = cache_dir_for_seal(seal)
+            msg, passed = _check_omni_deep(d, ident.entry.name, seal)
+            print(f"      omni.ja {msg}")
+            if passed is False and (d.resolve() == expected_dir.resolve() or d.name == expected_dir.name):
+                ok = False
 
     print("packages  :")
     pkg_lines, pin_problems, unverified = _package_section()
@@ -524,7 +548,7 @@ def _cmd_doctor(a) -> int:
         rc = EXIT_PROBLEM
     if not ok:
         print("fix       : repairing the sealed engine")
-        rc = _repair_engine(seal) or rc
+        rc = _repair_engine(seal, deep=bool(a.deep)) or rc
     if rc == EXIT_OK and unverified:
         # Everything that WAS a problem got repaired, but a check still did not
         # run. Exiting 0 here would hand back the false green through the fix

@@ -38,13 +38,16 @@ through here.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import logging
 import os
 import shutil
 import sys
 import tempfile
 import threading
-from typing import Iterable, Optional
+import time
+from typing import Iterable, Iterator, Optional
 
 # Fixed at import: the lock calls are the ones of the system this runs on, and a
 # test that stands in for another platform must not change which are used.
@@ -248,3 +251,86 @@ def sweep_owned_dirs(prefixes: Iterable[str], root: Optional[str] = None) -> lis
     except OSError:
         return []
     return sweep_locked(os.path.join(root, n) for n in names if n.startswith(prefixes))
+
+
+_file_locks_guard = threading.Lock()
+_file_locks: dict[str, threading.Lock] = {}
+_thread_held_locks = threading.local()
+
+
+def _blocking_lock(f) -> None:
+    """Acquire an exclusive OS lock on ``f``, blocking until available.
+
+    Raises ``OSError`` with ``ENOLCK`` / ``EOPNOTSUPP`` / ``ENOSYS`` when the
+    filesystem does not support advisory file locks.
+    """
+    if _WINDOWS:
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EDEADLOCK, errno.EAGAIN):
+                    time.sleep(0.05)
+                    continue
+                raise
+    else:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+
+
+@contextmanager
+def file_lock(path) -> Iterator[None]:
+    """Serialize concurrent installers across threads and OS processes on ``path``.
+
+    Re-entrant on the same thread so single-thread test harnesses that simulate
+    a concurrent winner inside an extraction hook do not self-deadlock, while
+    other threads and other OS processes block until the lock is released.
+    On filesystems that refuse advisory locks, falls back to the in-process
+    thread lock without failing the caller.
+    """
+    key = _key(path)
+    held: set[str] = getattr(_thread_held_locks, "paths", None)
+    if held is None:
+        held = set()
+        _thread_held_locks.paths = held
+    if key in held:
+        yield
+        return
+
+    with _file_locks_guard:
+        tlock = _file_locks.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _file_locks[key] = tlock
+
+    tlock.acquire()
+    held.add(key)
+    f = None
+    try:
+        parent = os.path.dirname(os.fspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        try:
+            f = open(os.fspath(path), "a+b")
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"\0")
+                f.flush()
+            _blocking_lock(f)
+        except OSError as exc:
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+                f = None
+            if not _refusal_logged.is_set():
+                _refusal_logged.set()
+                _log.debug("install lock %s unavailable (%s); continuing without OS lock", path, exc)
+        yield
+    finally:
+        if f is not None:
+            _unlock_and_close(f)
+        held.discard(key)
+        tlock.release()
