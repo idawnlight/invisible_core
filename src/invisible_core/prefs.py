@@ -1397,6 +1397,10 @@ def _apply_hardware(prefs: Dict[str, Any], profile: Profile) -> None:
     # anybody setting anything.
     _storage = bool(profile.hardware.storage_enabled)
     prefs["network.cookie.cookieBehavior"]    = 5 if _storage else 2
+    # Partition proxied HTTP connections by top-level site so third-party
+    # fetches from different top-level sites never share a proxy socket,
+    # matching unproxied Firefox and Chromium.
+    prefs["privacy.partition.network_state.connection_with_proxy"] = True
     prefs["dom.storage.enabled"]              = _storage
     prefs["zoom.stealth.fonts.generics"]      = profile.hardware.generics
     # The accessibility media features. Stock Firefox reads these generic prefs

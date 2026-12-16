@@ -38,15 +38,23 @@ _PROBS_BEFORE = [0.470921, 0.195745, 0.160284, 0.086524, 0.053901, 0.012766, 0.0
 _SOURCE = EngineSource.pinned()
 
 
-def _bucket(name: str) -> str:
+def _bucket(name: str, device_id: str = "") -> str:
     """dom/canvas/SanitizeRenderer.cpp ChooseDeviceReplacement, for the vendors the
-    Windows pool uses (Radeon names, GeForce, Intel), as the ANGLE renderer it yields."""
-    m = re.search(r"Radeon.*?((R[579X]|HD) )?([0-9][0-9][0-9]+)", name)
+    Windows pool uses (Radeon names, GeForce, Intel), as the ANGLE renderer it yields.
+
+    Modern Windows ANGLE appends the PCI device id in parentheses (e.g.
+    ``AMD Radeon(TM) Graphics (0x00001636)``), which kRadeon matches as a
+    post-HD Radeon model and maps to ``Radeon R9 200 Series``.
+    """
+    angle_name = (
+        f"{name} (0x{int(device_id, 16):08X})" if device_id else name
+    )
+    m = re.search(r"Radeon.*?((R[579X]|HD) )?([0-9][0-9][0-9]+)", angle_name)
     if m:
         if m.group(2) == "HD":
             return "Radeon HD 5850" if int(m.group(3)) >= 5000 else "Radeon HD 3200 Graphics"
         return "Radeon R9 200 Series"
-    if "AMD " in name or "Radeon" in name:
+    if "AMD " in angle_name or "Radeon" in angle_name:
         return "Radeon HD 3200 Graphics"
     m = re.search(r"GeForce.*?([0-9][0-9][0-9]+)", name)
     if m:
@@ -87,7 +95,15 @@ def test_every_persona_has_a_real_device():
 def test_every_device_sanitizes_to_its_bucket(renderer):
     # the page sees the bucket; a device from another bucket would contradict its renderer
     for d in _DATA["by_renderer"][renderer]:
-        assert f", {_bucket(d['windows_name'])} Direct3D11 vs_5_0" in renderer, d["label"]
+        assert f", {_bucket(d['windows_name'], d['device_id'])} Direct3D11 vs_5_0" in renderer, d["label"]
+
+
+def test_amd_integrated_slot_reports_radeon_r9_200_series():
+    for e in _POOL:
+        assert "Radeon HD 3200" not in e["renderer_out"]
+        assert "Radeon HD 3200" not in e["prefs"]["zoom.stealth.webgl.renderer"]
+    prefs = translate_profile_to_prefs(generate_profile(seed=1234), timezone="America/New_York")
+    assert "Radeon R9 200 Series" in prefs["zoom.stealth.webgl.renderer"]
 
 
 def test_feature_status_lists_every_live_feature():

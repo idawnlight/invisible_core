@@ -62,12 +62,13 @@ _DATA = pathlib.Path(_sampler.__file__).with_name("data")
 #: visible rather than plausible noise.
 _SWEEP = 1500
 
-#: sha256 over "seed:renderer\n" for seeds 0.._SWEEP. Re-pinned 2026-11-01, after
-#: the five Direct3D 10 class slots (7, 9-12) were replaced in place by real
-#: Windows 11 GPUs: 17 of the 1500 seeds moved (1.1%, against the 0.97% those
-#: slots weighed), every one of them a seed that drew a replaced slot. Before:
-#: 2ee88103..., pinned 2026-07-27 after the software rasterizer left slot 5.
-_PERSONA_MAP_DIGEST = "ff4c386c0dd19914cfb360ebf44bd85f0b49869ce0a767d4acd77c1d602dad8e"
+#: sha256 over "seed:renderer\n" for seeds 0.._SWEEP. Re-pinned 2026-12-16, after
+#: slot 3 (AMD integrated Renoir 0x1636, weight 8.65%) moved in place from
+#: Radeon HD 3200 Graphics to Radeon R9 200 Series to match modern Windows ANGLE
+#: under SanitizeRenderer.cpp: 132 of the 1500 seeds moved (8.80%), every one of
+#: them a seed that drew slot 3. Before: ff4c386c... (2026-11-01, slots 7, 9-12);
+#: 2ee88103... (2026-07-27, slot 5).
+_PERSONA_MAP_DIGEST = "6de1a3b0b38a3eda03ef8cb5abbff056e82cd0248159624f189380c7bc9683f1"
 
 #: Same shape over `render_noise_seed`, which indexes CLEAN_RENDER_SEEDS mod len.
 _RENDER_SEED_DIGEST = "04b3fabf65a60a434ae7a1ddd03cfd876b47681c917b2888891dbfdf01346d2c"
@@ -81,7 +82,8 @@ _ANCHORS = {
     7: "ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0, D3D11)",
     42: "ANGLE (Intel, Intel(R) HD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
     123: "ANGLE (Intel, Intel(R) HD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
-    1234: "ANGLE (AMD, Radeon HD 3200 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
+    # drew Radeon HD 3200 Graphics (slot 3, Renoir 0x1636) until 2026-12-16
+    1234: "ANGLE (AMD, Radeon R9 200 Series Direct3D11 vs_5_0 ps_5_0, D3D11)",
 }
 
 #: The canonical class list. `_sampler._GPU_CLASSES` exists and was referenced by
