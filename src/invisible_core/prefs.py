@@ -558,9 +558,17 @@ _BASELINE: Dict[str, Any] = {
     # (STEALTH-HOOK on termsofuse.acceptedVersion/acceptedDate in firefox.js):
     # with the core declaring it, that is the engine's default no longer
     # deciding anything.
+    #
+    # Mozilla's live Nimbus privacy-notice rollouts also compare
+    # `termsofuse.acceptedDate` against a rollout cutoff (for example
+    # `updated-privacy-notice-notification-dec-2026` fires whenever the stored
+    # timestamp is below `1797249600000` = 2026-12-14T12:00:00Z, sliding in a
+    # 40 px infobar). Keep the baseline past that cutoff so pure pref
+    # composition stays deterministic; `launch.write_user_js` also advances an
+    # un-overridden baseline timestamp at launch so profiles never age out.
     "browser.preonboarding.enabled":                      False,
     "termsofuse.acceptedVersion":                         4,
-    "termsofuse.acceptedDate":                            "1785573000000",
+    "termsofuse.acceptedDate":                            "1797840000000",
 
     # ⛔ THE FIVE NEWTAB PREFS WERE REMOVED (2026-08-20), AND IT IS AN OWNER
     # DECISION: "I want the original code back, of the 34mb, put this process

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,30 @@ from . import _engine_env
 from . import environment
 from ._headless import DESKTOP_ENV
 from ._webrtc_network import network_to_declare
+
+_TOU_ACCEPTED_DATE_KEY = "termsofuse.acceptedDate"
+_TOU_REFRESH_BUCKET_S = 3600
+
+
+def _fresh_tou_accepted_date(value: Any) -> Any:
+    """Keep the core's baseline Terms-of-Use acceptance date fresh at launch.
+
+    Mozilla's live Nimbus privacy-notice rollouts gate an animated 40 px infobar
+    on ``termsofuse.acceptedDate < <cutoff_ms>`` (for example
+    ``updated-privacy-notice-notification-dec-2026`` at ``1797249600000``).
+    Pure pref composition stays 100% deterministic by emitting the static
+    baseline value; when writing ``user.js``, if the pref still holds that exact
+    baseline string (not overridden by caller ``extra_prefs``), advance it to at
+    least the start of the current UTC hour so profiles never age out behind
+    future date-gated rollouts while sequential writes stay byte-identical.
+    """
+    from .prefs import _BASELINE
+
+    declared = _BASELINE.get(_TOU_ACCEPTED_DATE_KEY)
+    if not (isinstance(value, str) and isinstance(declared, str) and value == declared):
+        return value
+    hour_ms = (int(time.time()) // _TOU_REFRESH_BUCKET_S) * _TOU_REFRESH_BUCKET_S * 1000
+    return str(max(int(declared), hour_ms))
 
 
 def _pref_literal(name: str, v: Any) -> str:
@@ -76,7 +101,10 @@ def write_user_js(profile_dir: "str | os.PathLike[str]", prefs: Dict[str, Any], 
     d = Path(profile_dir)
     d.mkdir(parents=True, exist_ok=True)
     out = d / "user.js"
-    lines = [f"user_pref({json.dumps(k)}, {_pref_literal(k, v)});" for k, v in prefs.items()]
+    lines = [
+        f"user_pref({json.dumps(k)}, {_pref_literal(k, _fresh_tou_accepted_date(v) if k == _TOU_ACCEPTED_DATE_KEY else v)});"
+        for k, v in prefs.items()
+    ]
     out.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     # ⛔ THE SECURITY STATE (the intermediates, OneCRL and the CRLite filters a retail Firefox has in `cert_storage` from its first second) IS PLACED HERE, AND ONLY
     # HERE: this is the one writer, so every launch of the core and of the wrapper passes through it exactly once, and the directory has one author. It is COPIED
