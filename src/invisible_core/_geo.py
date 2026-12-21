@@ -29,16 +29,18 @@ import re
 import socket
 import threading
 import time
+import warnings
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Sequence
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Union
 from urllib.parse import quote, urlsplit
 # At import, as in prefs.py: zoneinfo resolves its search path from the real
 # platform the first time it is imported.
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
+from urllib3.exceptions import InsecureRequestWarning
 
-from . import _udp_exit, environment
+from . import _proxy, _udp_exit, environment
 from ._geoip_db import ensure_geoip_mmdb, geoip_mmdb_path
 from ._geoposition import DeclaredPosition, position_to_declare
 from ._locale import SessionLocale, _decide
@@ -362,6 +364,12 @@ def _without_credentials(text: str, proxy: Optional[Dict[str, str]]) -> str:
         return text
     user = proxy.get("username") or ""
     pwd = proxy.get("password") or ""
+    if not user and not pwd:
+        try:
+            endpoint = _parse_proxy_for_requests(proxy)
+            user, pwd = endpoint.username, endpoint.password
+        except ValueError:
+            pass
     for u, w in ((user, pwd), (quote(user, safe=""), quote(pwd, safe=""))):
         if u or w:
             text = text.replace(f"{u}:{w}@", "***@")
@@ -377,9 +385,30 @@ def _proxy_is_set(proxy: Optional[Dict[str, str]]) -> bool:
     return bool(server) and server.lower() != "direct://"
 
 
+def _parse_proxy_for_requests(proxy: Dict[str, str]) -> _proxy.ProxyEndpoint:
+    """Parse a proxy dict via :func:`_proxy.parse_proxy`, also accepting the
+    ``requests`` remote-DNS spellings ``socks5h://`` and ``socks4a://``."""
+    server = str(proxy.get("server") or "").strip()
+    normalized = proxy
+    if "://" in server:
+        given, rest = server.split("://", 1)
+        low_scheme = given.lower()
+        if low_scheme == "socks5h":
+            normalized = {**proxy, "server": f"socks5://{rest}"}
+        elif low_scheme == "socks4a":
+            normalized = {**proxy, "server": f"socks4://{rest}"}
+    endpoint = _proxy.parse_proxy(normalized)
+    if endpoint is None:
+        raise ValueError(f"proxy server {server!r} is empty or direct")
+    return endpoint
+
+
 def _proxies_for_requests(proxy: Dict[str, str]) -> Dict[str, str]:
     """Translate our proxy dict into a ``requests`` proxies mapping.
 
+    Delegates URL parsing to :func:`invisible_core._proxy.parse_proxy` so
+    default-port URLs and embedded ``user:pass@`` credentials follow one rule
+    across the core.
     Every SOCKS scheme maps to the spelling of the library that sends the NAME to
     the proxy: ``socks5h`` for SOCKS5 and ``socks4a`` for SOCKS4 (urllib3 /
     PySocks ``rdns=True``). The plain ``socks5`` and ``socks4`` spellings resolve
@@ -387,35 +416,19 @@ def _proxies_for_requests(proxy: Dict[str, str]) -> Dict[str, str]:
     resolver before the browser exists. HTTP/HTTPS pass through unchanged.
     Credentials are URL-encoded.
     """
-    server = (proxy.get("server") or "").strip()
-    low = server.lower()
-    given = low.split("://", 1)[0] if "://" in low else ""
-    if given in ("socks5", "socks5h", "socks"):
-        scheme = "socks5h"
-    elif given in ("socks4", "socks4a"):
-        scheme = "socks4a"
-    elif given == "https":
-        scheme = "https"
-    else:
-        scheme = "http"
-
-    host_port = server.split("://", 1)[1] if "://" in server else server
-    if ":" not in host_port:
-        # The same refusal `configure_proxy` makes, on the same dict. These two
-        # are the only readers of a proxy endpoint in the package and they used
-        # to disagree: this one built `socks5h://host` with no port and handed it
-        # to requests while the browser side wrote no proxy pref at all, so one
-        # half of a session was proxied and the other was not.
-        raise ValueError(
-            f"proxy server {server!r} has no port. An endpoint needs host:port "
-            f"- e.g. socks5://host:1080")
-    user = proxy.get("username") or ""
-    pwd = proxy.get("password") or ""
-    if user:
-        auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@"
+    endpoint = _parse_proxy_for_requests(proxy)
+    scheme = {
+        "socks": "socks5h",
+        "socks4": "socks4a",
+        "https": "https",
+        "http": "http",
+    }[endpoint.type]
+    host = f"[{endpoint.host}]" if ":" in endpoint.host else endpoint.host
+    if endpoint.username or endpoint.password:
+        auth = f"{quote(endpoint.username, safe='')}:{quote(endpoint.password, safe='')}@"
     else:
         auth = ""
-    url = f"{scheme}://{auth}{host_port}"
+    url = f"{scheme}://{auth}{host}:{endpoint.port}"
     return {"http": url, "https": url}
 
 
@@ -450,21 +463,30 @@ class _BoundAdapter(requests.adapters.HTTPAdapter):
 
 
 def _http_get(url: str, proxies: Optional[Dict[str, str]] = None,
-              timeout: Any = None, family: int = socket.AF_INET):
+              timeout: Any = None, family: int = socket.AF_INET,
+              *, verify: Union[bool, str] = True):
     """One GET of an echo endpoint. THE seam to the network of this module.
 
     Through a proxy the address family is the proxy's business and the request is
     a plain ``requests.get``. Direct, it is made by a private session bound to
     ``family``, which keeps the choice off every global."""
     if proxies:
-        return requests.get(url, proxies=proxies, timeout=timeout)
+        if verify is False:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", InsecureRequestWarning)
+                return requests.get(url, proxies=proxies, timeout=timeout, verify=verify)
+        return requests.get(url, proxies=proxies, timeout=timeout, verify=verify)
     source = _V6_SOURCE if family == socket.AF_INET6 else _V4_SOURCE
     with requests.Session() as session:
         adapter = _BoundAdapter(source)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         try:
-            return session.get(url, timeout=timeout)
+            if verify is False:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", InsecureRequestWarning)
+                    return session.get(url, timeout=timeout, verify=verify)
+            return session.get(url, timeout=timeout, verify=verify)
         except requests.exceptions.ConnectionError as exc:
             if _bind_refused_the_family(exc, url, family):
                 # Not a DNS failure: every address of the OTHER family refused the
@@ -498,7 +520,7 @@ def _bind_refused_the_family(exc: BaseException, url: str, family: int) -> bool:
         return False
 
 
-def _host_is_ipv6_only() -> bool:
+def _host_is_ipv6_only(*, verify: Union[bool, str] = True) -> bool:
     """True when an IPv6-only echo answers with an IPv6 address. Asked only after
     the IPv4 echo could not connect, so a True here means: IPv6 yes, IPv4 route no.
     Any failure is False (an offline machine stays an offline machine)."""
@@ -508,9 +530,14 @@ def _host_is_ipv6_only() -> bool:
         if remaining <= 0:
             break
         try:
-            resp = _http_get(url, proxies=None,
-                             timeout=(remaining / 2, remaining / 2),
-                             family=socket.AF_INET6)
+            if verify is True:
+                resp = _http_get(url, proxies=None,
+                                 timeout=(remaining / 2, remaining / 2),
+                                 family=socket.AF_INET6)
+            else:
+                resp = _http_get(url, proxies=None,
+                                 timeout=(remaining / 2, remaining / 2),
+                                 family=socket.AF_INET6, verify=verify)
             resp.raise_for_status()
             if ipaddress.ip_address(resp.text.strip()).version == 6:
                 return True
@@ -537,6 +564,7 @@ def discover_egress_ip(
     *,
     timeout: float = 10.0,
     budget: float = 15.0,
+    verify: Union[bool, str] = True,
 ) -> str:
     """Return the public egress IP. See :func:`_measure_egress_ip` for how it is
     measured and what it raises.
@@ -548,8 +576,8 @@ def discover_egress_ip(
     WITH A PROXY nothing is shared: a rotating proxy answers with a different exit for every connection, so each
     request is its own measurement. Nor do they queue: requests through proxies run side by side.
     """
-    if proxy:
-        return _measure_egress_ip(proxy, timeout=timeout, budget=budget)
+    if proxy or verify is not True:
+        return _measure_egress_ip(proxy, timeout=timeout, budget=budget, verify=verify)
 
     global _egress_flight
     with _egress_lock:
@@ -581,6 +609,7 @@ def _measure_egress_ip(
     *,
     timeout: float = 10.0,
     budget: float = 15.0,
+    verify: Union[bool, str] = True,
 ) -> str:
     """Measure the public egress IP: ONE round of requests, nothing shared.
 
@@ -630,9 +659,15 @@ def _measure_egress_ip(
             # so the loop really does reach the second and third endpoint when
             # the first goes quiet.
             slice_ = min(timeout, remaining)
-            resp = _http_get(
-                url, proxies=proxies, timeout=(slice_ / 2, slice_ / 2)
-            )
+            if verify is True:
+                resp = _http_get(
+                    url, proxies=proxies, timeout=(slice_ / 2, slice_ / 2)
+                )
+            else:
+                resp = _http_get(
+                    url, proxies=proxies, timeout=(slice_ / 2, slice_ / 2),
+                    verify=verify,
+                )
             resp.raise_for_status()
             ip = resp.text.strip()
             parsed = ipaddress.ip_address(ip)  # raises ValueError if not an IP
@@ -662,7 +697,9 @@ def _measure_egress_ip(
 
     proxied = bool(proxies)
     kinds = {a.kind for a in attempts}
-    if not proxied and kinds == {"connect_failed"} and _host_is_ipv6_only():
+    if not proxied and kinds == {"connect_failed"} and (
+        _host_is_ipv6_only() if verify is True else _host_is_ipv6_only(verify=verify)
+    ):
         raise GeoTimezoneError(
             _remedy("ipv6_only_no_proxy", False),
             kind="ipv6_only_no_proxy", attempts=tuple(attempts))
@@ -992,6 +1029,8 @@ def _geoip_database(ip: str, proxied: bool) -> Any:
 def prepare_session_geo(
     timezone: str, proxy: Optional[Dict[str, str]], locale: Optional[str] = "auto",
     *, seed: Optional[int] = None, udp_stun_servers: Optional[Sequence[str]] = None,
+    verify: Union[bool, str] = True,
+    probe_egress: bool = True,
 ) -> SessionGeo:
     """Resolve the session timezone, egress IP AND language in ONE round-trip.
 
@@ -1024,10 +1063,19 @@ def prepare_session_geo(
     ``SessionGeo.udp_exit`` is always FINAL: this call waits for the UDP exchange, which has no deadline of its own (it ends
     by an answer, a refusal, the control connection closing or the end of nICEr's schedule, 11.1 s:
     :mod:`invisible_core._udp_exit`), so what a page sees of the proxy never depends on the host's speed.
+
+    ``verify`` controls TLS verification for egress IP discovery (default ``True``: fail closed on untrusted certificates;
+    callers may pass ``False`` or a CA bundle path explicitly).
+
+    ``probe_egress`` defaults to ``True``. When ``False`` and ``timezone`` is an explicit IANA zone (not ``""`` or
+    ``"auto"``), egress IP discovery and UDP exit measurement are skipped so dead or blackholed proxies do not stall
+    session setup. When ``timezone`` is empty or ``"auto"``, egress discovery still runs and fails closed as usual.
     """
     stun_servers = _udp_exit.stun_servers(udp_stun_servers)
     tz = (timezone or "").strip()
     proxy_set = _proxy_is_set(proxy)
+    explicit_tz = bool(tz and tz.lower() != "auto")
+    should_probe = probe_egress or not explicit_tz
 
     # ⛔ ONE DISCOVERY, WITH A PROXY OR WITHOUT ONE, reused by the zone, the
     # language and the position. The session's geography is the EXIT's, and
@@ -1042,15 +1090,19 @@ def prepare_session_geo(
     egress_err: Optional[Exception] = None
     # ⛔ THE UDP EXIT IS MEASURED BESIDE THE TCP EXIT, through the same proxy, on a thread: the two are independent
     # until they are compared, so a launch pays the longer of the two and not their sum. SOCKS5 only; None otherwise.
-    pending = _udp_exit.start_measurement(proxy, stun_servers) if proxy_set else None
-    try:
-        egress_ip = discover_egress_ip(proxy if proxy_set else None)
-    except GeoTimezoneError as exc:
-        if exc.kind == "ipv6_only_no_proxy":
-            raise  # no route for the browser: not a geo gap an explicit zone covers
-        egress_err = exc
-    except Exception as exc:  # noqa: BLE001
-        egress_err = exc
+    pending = _udp_exit.start_measurement(proxy, stun_servers) if (proxy_set and should_probe) else None
+    if should_probe:
+        try:
+            if verify is True:
+                egress_ip = discover_egress_ip(proxy if proxy_set else None)
+            else:
+                egress_ip = discover_egress_ip(proxy if proxy_set else None, verify=verify)
+        except GeoTimezoneError as exc:
+            if exc.kind == "ipv6_only_no_proxy":
+                raise  # no route for the browser: not a geo gap an explicit zone covers
+            egress_err = exc
+        except Exception as exc:  # noqa: BLE001
+            egress_err = exc
     udp_exit = pending.result(egress_ip) if pending is not None else None
 
     # Timezone resolution - the precedence of the module docstring.
