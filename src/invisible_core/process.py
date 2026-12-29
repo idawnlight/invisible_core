@@ -86,7 +86,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import environment
 
@@ -809,6 +809,71 @@ def _living_in_group(pgid: int) -> Optional[bool]:
     return None if pids is None else bool(pids)
 
 
+def _proc_start_key(pid: int) -> Optional[Any]:
+    """OS process start-time token for ``pid`` (field 22 of ``/proc/<pid>/stat`` on Linux,
+    or ``psutil.Process.create_time()`` fallback elsewhere). Returns None if unavailable."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as stat:
+            tail = stat.read().rpartition(b")")[2].split()
+        return int(tail[19])
+    except (OSError, ValueError, IndexError):
+        pass
+    if os.path.isdir("/proc"):
+        return None
+    if psutil is not None:
+        try:
+            return psutil.Process(pid).create_time()
+        except Exception:
+            return None
+    return None
+
+
+def _proc_state(pid: int) -> Optional[bytes]:
+    """Return the single-byte process state from ``/proc/<pid>/stat``, or None."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as stat:
+            tail = stat.read().rpartition(b")")[2].split()
+        return tail[0]
+    except (OSError, ValueError, IndexError):
+        pass
+    if os.path.isdir("/proc"):
+        return None
+    if psutil is not None:
+        try:
+            status = psutil.Process(pid).status()
+            return b"Z" if status == psutil.STATUS_ZOMBIE else b"R"
+        except Exception:
+            return None
+    return None
+
+
+def _proc_is_alive_with_key(pid: int, start_key: Optional[Any]) -> bool:
+    """True iff ``pid`` still carries ``start_key`` and is not a zombie or dead."""
+    if start_key is None:
+        return False
+    cur_key = _proc_start_key(pid)
+    if cur_key is None or cur_key != start_key:
+        return False
+    state = _proc_state(pid)
+    return state is not None and state not in (b"Z", b"X")
+
+
+def _proc_has_token(pid: int, token: SessionToken) -> Optional[bool]:
+    """Check ``/proc/<pid>/environ`` directly for ``INVPW_SESSION_TOKEN=<token>`` without psutil.
+
+    Returns True when matched, False when readable and absent, None when unreadable.
+    """
+    if not token or not token.value:
+        return None
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as envf:
+            raw = envf.read()
+    except OSError:
+        return None
+    needle = ("%s=%s" % (TOKEN_VAR, token.value)).encode("utf-8")
+    return needle in raw.split(b"\x00")
+
+
 def _command_line_of(pid: int) -> List[str]:
     """The command line of a process (the one place it is read, which is what a test counts)."""
     if psutil is None:
@@ -899,13 +964,22 @@ class EngineTree:
     """
 
     def __init__(self, pid: int, job: Optional["EngineJob"] = None, *,
-                 group: bool = False, poll: Any = None) -> None:
+                 group: bool = False, poll: Any = None,
+                 token: Optional[SessionToken] = None) -> None:
         self.pid = pid
         self.job = job
         #: The engine is the leader of a process group of its own (POSIX spawn): its pid is the group's.
         self.group = group
         #: Reaps the leader (our child) when it has exited, or None: a zombie leader keeps its group "alive".
         self._poll = poll
+        #: Optional session token used on POSIX to verify group members after leader exit against PID/PGID reuse.
+        self._token: Optional[SessionToken] = token if (token and token.value) else None
+        #: Start-time identity key captured for the leader PID at construction.
+        self._leader_start_key: Optional[Any] = _proc_start_key(pid)
+        #: True once our leader has been confirmed exited/reaped.
+        self._leader_exited = False
+        #: Known live child (pid, start_key) pairs observed while our leader was provably alive.
+        self._verified_children: set = set()
         #: `killpg(pid, 0)` said nobody is left: the number is never signalled again.
         self._gone = False
         #: When the members of the group were last looked at (`_living_member`).
@@ -914,8 +988,8 @@ class EngineTree:
         self.closed = False
         self._lock = threading.Lock()
         self._seen: Dict[int, Any] = {}
-        #: pid -> whether its command line says it outlives the browser (`wait_browser_gone`, `_survives`).
-        self._kind: Dict[int, bool] = {}
+        #: (pid, start_key) -> whether its command line says it outlives the browser (`wait_browser_gone`, `_survives`).
+        self._kind: Dict[Tuple[int, Any], bool] = {}
         self._root: Any = None
         if psutil is not None:
             try:
@@ -923,6 +997,8 @@ class EngineTree:
                 self._seen[pid] = self._root
             except Exception:
                 pass
+        if self.group and self._token is None and self._leader_start_key is not None:
+            self._snapshot_verified_children()
 
     # ── listing ─────────────────────────────────────────────────────────────
     def _list(self) -> None:
@@ -967,40 +1043,124 @@ class EngineTree:
         return procs
 
     def remember(self) -> None:
-        """List the tree now, so that it is known when the engine is gone.
-
-        Only a tree with neither a job nor a group needs it: a job is asked at
-        the end (`release`), a group by its number, and what is in either then
-        is everything there is."""
-        if self.job is None and not self.group:
+        """Snapshot the tree now so survivors are known once the engine exits."""
+        if self.group:
+            if self._token is None:
+                self._snapshot_verified_children()
+        elif self.job is None:
             self.members()
 
     # ── the group ───────────────────────────────────────────────────────────
+    def _snapshot_verified_children(self, *, allow_unreaped_zombie: bool = False) -> None:
+        """Record live ``(pid, start_key)`` group members while our leader's identity is provably intact."""
+        if self._gone or self._leader_exited or self._leader_start_key is None:
+            return
+        if allow_unreaped_zombie:
+            cur_key = _proc_start_key(self.pid)
+            if cur_key is None or cur_key != self._leader_start_key:
+                return
+        else:
+            if self._leader_reaped():
+                return
+            if not _proc_is_alive_with_key(self.pid, self._leader_start_key):
+                return
+        pids = _pids_in_group(self.pid)
+        if not pids:
+            return
+        observed: List[Tuple[int, Any]] = []
+        for member_pid in pids:
+            if member_pid == self.pid:
+                continue
+            member_key = _proc_start_key(member_pid)
+            if member_key is not None:
+                observed.append((member_pid, member_key))
+        if observed:
+            with self._lock:
+                self._verified_children.update(observed)
+
     def _group_alive(self) -> bool:
-        """Whether the process group has a member (`killpg(pgid, 0)`: ESRCH is empty)."""
+        """Whether the process group has a verified living member."""
         if self._gone:
             return False
-        leader = None
-        if self._poll is not None:
-            try:
-                leader = self._poll()
-            except Exception:
-                pass
+        if self._leader_reaped() or not _proc_is_alive_with_key(self.pid, self._leader_start_key):
+            return self._living_member()
+        if self._token is None:
+            self._snapshot_verified_children()
         try:
             os.killpg(self.pid, 0)
         except ProcessLookupError:
             self._gone = True
             return False
-        except OSError:                    # EPERM: it has members, and they are not ours to signal
-            return True
-        if leader is None:                 # the leader runs, or there is none to ask: the group is alive
-            return True
-        return self._living_member()
+        except OSError:
+            return self._living_member(force=True)
+        return True
 
     #: Seconds between two looks at the members of a group whose leader is gone.
     LOOK_EVERY = 0.25
 
-    def _living_member(self) -> bool:
+    def _leader_reaped(self) -> bool:
+        if self._leader_exited:
+            return True
+        if self._poll is None:
+            return False
+        try:
+            code = self._poll()
+        except ChildProcessError:
+            if _proc_is_alive_with_key(self.pid, self._leader_start_key):
+                return False
+            self._leader_exited = True
+            return True
+        except Exception:
+            return False
+        if code is not None:
+            self._leader_exited = True
+            return True
+        return False
+
+    def _verified_group_pids(self) -> Optional[List[int]]:
+        """Living PIDs in group ``self.pid`` verified to belong to this launch after leader exit.
+
+        Never fails open:
+        - Any living process holding ``pid == self.pid`` after leader exit proves PID reuse.
+        - When ``self._token`` is set, every member MUST positively carry ``self._token``
+          (``_proc_has_token(pid, self._token) is True``; both ``False`` and ``None`` are rejected).
+        - When ``self._token`` is None, a member is accepted ONLY if ``(pid, start_key)`` was
+          previously observed while our original leader was provably alive.
+        """
+        pids = _pids_in_group(self.pid)
+        if pids is None:
+            return None
+        if not pids:
+            self._gone = True
+            return []
+        with self._lock:
+            known = set(self._verified_children)
+        verified: List[int] = []
+        for member_pid in pids:
+            if member_pid == self.pid:
+                # Leader was already reaped, so any living process holding self.pid is a reused PID.
+                self._gone = True
+                return []
+            if self._token is not None:
+                has_tok = _proc_has_token(member_pid, self._token)
+                if has_tok is False:
+                    self._gone = True
+                    return []
+                if has_tok is not True:
+                    # Unreadable /proc/<pid>/environ (e.g. another user's reused PID or exited race): never fail open.
+                    continue
+                verified.append(member_pid)
+            else:
+                member_key = _proc_start_key(member_pid)
+                if member_key is None or (member_pid, member_key) not in known:
+                    continue
+                verified.append(member_pid)
+        if not verified:
+            self._gone = True
+            return []
+        return verified
+
+    def _living_member(self, *, force: bool = False) -> bool:
         """`killpg(pgid, 0)` answers for a ZOMBIE too, and the leader is gone: is anything in the group alive?
 
         ⛔ A ZOMBIE IS NOT A MEMBER. A process nobody reaps stays a zombie: the pingsender that outlives the engine, in a container
@@ -1008,23 +1168,69 @@ class EngineTree:
         would wait for ever. So, ONLY when the leader has been reaped and the group still answers, the group is looked at once:
         one pass over `/proc/*/stat`, reading each process's state and group and nothing else (its environment never), and
         again at most every `LOOK_EVERY` seconds while something lives. A group of zombies is empty."""
+        try:
+            os.killpg(self.pid, 0)
+        except ProcessLookupError:
+            self._gone = True
+            return False
+        except OSError:
+            # EPERM (e.g. another user reused the PGID): verify immediately and never assume alive.
+            force = True
         now = time.monotonic()
-        if now - self._looked < self.LOOK_EVERY and self._looked:
+        if not force and self._looked and now - self._looked < self.LOOK_EVERY:
             return True
         self._looked = now
-        living = _living_in_group(self.pid)
-        if living is False:
+        verified = self._verified_group_pids()
+        if not verified:
             self._gone = True
             return False
         return True
 
-    def _signal_group(self, number: int) -> None:
-        if not self._group_alive():
-            return
-        try:
-            os.killpg(self.pid, number)
-        except OSError:
-            pass
+    def _signal_group(self, number: int) -> bool:
+        if self._gone:
+            return False
+        if not self._leader_reaped() and _proc_is_alive_with_key(self.pid, self._leader_start_key):
+            # Original leader is provably alive (same start_key, non-zombie): PGID cannot be reused.
+            if self._token is None:
+                self._snapshot_verified_children()
+            try:
+                os.killpg(self.pid, number)
+                return True
+            except ProcessLookupError:
+                self._gone = True
+                return False
+            except OSError:
+                return False
+        # Leader has exited (or cannot be verified alive): NEVER call os.killpg.
+        # Signal ONLY individually verified surviving PIDs.
+        verified = self._verified_group_pids()
+        if not verified:
+            self._gone = True
+            return False
+        with self._lock:
+            known = set(self._verified_children)
+        signalled = False
+        for member_pid in verified:
+            if member_pid == self.pid:
+                continue
+            if self._token is not None:
+                if _proc_has_token(member_pid, self._token) is not True:
+                    continue
+            else:
+                cur_key = _proc_start_key(member_pid)
+                if cur_key is None or (member_pid, cur_key) not in known:
+                    continue
+            try:
+                os.kill(member_pid, number)
+                signalled = True
+            except ProcessLookupError:
+                continue
+            except OSError:
+                continue
+        if not signalled:
+            if not self._verified_group_pids():
+                self._gone = True
+        return signalled
 
     def _wait_group(self, timeout: float) -> bool:
         """True once the group is empty, False after `timeout` seconds."""
@@ -1036,7 +1242,22 @@ class EngineTree:
         return True
 
     def _group_members(self) -> List[Any]:
-        if psutil is None or not self._group_alive():
+        if psutil is None or self._gone:
+            return []
+        if self._leader_reaped() or not _proc_is_alive_with_key(self.pid, self._leader_start_key):
+            verified = self._verified_group_pids()
+            if not verified:
+                return []
+            found = []
+            for pid in verified:
+                try:
+                    proc = psutil.Process(pid)
+                    if alive(proc):
+                        found.append(proc)
+                except Exception:
+                    pass
+            return found
+        if not self._group_alive():
             return []
         found = []
         for proc in psutil.process_iter(["pid"]):
@@ -1088,9 +1309,15 @@ class EngineTree:
             return []
         except OSError:
             pass
-        pids = _pids_in_group(self.pid)
-        if pids is not None and not pids:        # only zombies: nobody is left to wait for
+        if self._leader_reaped() or not _proc_is_alive_with_key(self.pid, self._leader_start_key):
+            pids = self._verified_group_pids()
+        else:
+            if self._token is None:
+                self._snapshot_verified_children()
+            pids = _pids_in_group(self.pid)
+        if not pids:        # only zombies or unverified reused group: nobody is left to wait for
             self._gone = True
+            return []
         return pids
 
     def _survives(self, pid: int) -> bool:
@@ -1103,7 +1330,8 @@ class EngineTree:
         exits. POSIX remembers only a yes: a process the browser has forked and not yet executed still has the
         browser's own command line, and asking again a moment later (a read of `/proc`, which is cheap) is what tells
         a sender from the content process it was made out of."""
-        known = self._kind.get(pid)
+        cache_key = (pid, _proc_start_key(pid))
+        known = self._kind.get(cache_key)
         if known is not None:
             return known
         try:
@@ -1114,7 +1342,7 @@ class EngineTree:
             return False                         # not readable: not ours to call a survivor, and asked again
         verdict = outlives_the_browser(command)
         if verdict or _command_line_is_final():
-            self._kind[pid] = verdict
+            self._kind[cache_key] = verdict
         return verdict
 
     def _wait(self, procs: List[Any], timeout: float) -> List[Any]:
@@ -1142,11 +1370,13 @@ class EngineTree:
                 return 0
             if grace > 0 and self._wait_group(grace):
                 return 0
-            self._signal_group(signal.SIGTERM)
+            signalled = self._signal_group(signal.SIGTERM)
+            if not signalled and self._gone:
+                return 0
             if not self._wait_group(timeout):
-                self._signal_group(signal.SIGKILL)
+                signalled = self._signal_group(signal.SIGKILL) or signalled
                 self._wait_group(1.0)
-            return 1
+            return 1 if signalled else 0
         procs = self.members()
         if procs and grace > 0:
             procs = self._wait(procs, grace)

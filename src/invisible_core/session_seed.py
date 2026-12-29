@@ -20,6 +20,8 @@ import secrets
 from pathlib import Path
 from typing import Optional, Union
 
+from ._paths import validate_profile_dir
+
 #: The file, inside a profile directory, that records its seed. Outside
 #: `chrome/`, so no content process can read it, and read by nothing in the
 #: browser.
@@ -57,6 +59,8 @@ def resolve_session_seed(seed: Optional[int] = None,
     the profile's cookies on another machine, which is what the record exists
     to prevent. ``record_session_seed`` writes the record at launch.
     """
+    if profile_dir is not None:
+        validate_profile_dir(profile_dir)
     recorded = _recorded(profile_dir) if profile_dir is not None else None
     if recorded is None:
         return int(seed) if seed is not None else new_seed()
@@ -72,6 +76,7 @@ def record_session_seed(profile_dir: "Union[str, os.PathLike[str]]", seed: int) 
     has a record keeps it, and a different seed is refused here too: between
     `resolve_session_seed` and the launch another session may have recorded one.
     """
+    validate_profile_dir(profile_dir)
     recorded = _recorded(profile_dir)
     if recorded is not None:
         if recorded != int(seed):

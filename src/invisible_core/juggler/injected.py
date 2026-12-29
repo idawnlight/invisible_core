@@ -47,7 +47,7 @@ import threading
 from collections import OrderedDict
 from typing import Any, Optional
 
-from .connection import ProtocolError, ReplyTimeout
+from .connection import Connection, ProtocolError, ReplyTimeout, TargetClosedError
 from .deadline import Deadline
 
 #: ⛔ Must stay equal to the driver's `UTILITY_WORLD_NAME` and to the name
@@ -119,8 +119,13 @@ class ContextDestroyed(RuntimeError):
 #: The engine's two answers for a context that went away under a command: the
 #: refusal of an id it does not have, and the rejection of a call that was
 #: waiting on a promise when its context was destroyed.
-_CONTEXT_GONE = ("Failed to find execution context with id",
-                 "Execution context was destroyed!")
+_CONTEXT_GONE = (
+    "Failed to find execution context with id",
+    "Execution context was destroyed!",
+    "evaluation terminated",
+    "Cannot find context with specified id",
+    "Inspected target navigated or closed",
+)
 
 def js_truthy(remote: dict) -> bool:
     """JavaScript's ToBoolean of a value the engine returned BY REFERENCE.
@@ -157,7 +162,12 @@ def js_truthy(remote: dict) -> bool:
 #: `31-client-fork.md`.
 _READS = {
     "textContent": "(injected, el) => el.textContent || ''",
-    "innerText": "(injected, el) => el.innerText",
+    "innerText": (
+        "(injected, el) => {"
+        "  if (!el || el.nodeType !== 1"
+        "      || el.namespaceURI !== 'http://www.w3.org/1999/xhtml')"
+        "    throw new Error('Node is not an HTMLElement');"
+        "  return el.innerText; }"),
     "innerHTML": "(injected, el) => el.innerHTML",
     # ⛔ Only valid on input, textarea and select: on a div it would silently
     # return `undefined`, so it REFUSES instead.
@@ -178,9 +188,230 @@ _READS = {
     "ariaSnapshot": "(injected, el, o) => injected.ariaSnapshot(el, o)",
 }
 
+#: Utility-world Xray-safe check: is `el` (or `rect` inside `el`'s border box)
+#: clipped by any overflow-clipping ancestor container (including across shadow
+#: roots), excluding the document root / scrolling element itself?
+#: Stops ancestor clipping checks across `position: fixed` boundaries unless an
+#: ancestor establishes a fixed-position containing block via
+#: `transform`/`filter`/`perspective`/`contain`.
+_CLIPPED_BY_SCROLL_CONTAINER_JS = (
+    "(el, rect) => {"
+    "  const node = el && el.nodeType === 1 ? el : el && el.parentElement;"
+    "  if (!node || !node.isConnected) return false;"
+    "  const doc = node.ownerDocument;"
+    "  const win = doc && doc.defaultView;"
+    "  if (!win) return false;"
+    "  const box = node.getBoundingClientRect();"
+    "  if (!box || (box.width === 0 && box.height === 0)) return false;"
+    "  const r = rect ? {"
+    "    left: box.left + rect.x,"
+    "    top: box.top + rect.y,"
+    "    right: box.left + rect.x + (rect.width || 0),"
+    "    bottom: box.top + rect.y + (rect.height || 0),"
+    "  } : {"
+    "    left: box.left + box.width / 2,"
+    "    top: box.top + box.height / 2,"
+    "    right: box.left + box.width / 2,"
+    "    bottom: box.top + box.height / 2,"
+    "  };"
+    "  const rootEl = doc.documentElement;"
+    "  const scrollingEl = doc.scrollingElement;"
+    "  const clip = new Set(['auto', 'scroll', 'hidden', 'clip']);"
+    "  const parentOf = (n) => {"
+    "    if (n.assignedSlot) return n.assignedSlot;"
+    "    if (n.parentElement) return n.parentElement;"
+    "    const root = typeof n.getRootNode === 'function' ? n.getRootNode() : null;"
+    "    return root && root !== doc && root.host ? root.host : null;"
+    "  };"
+    "  const isFixedCB = (st) => {"
+    "    if (!st) return false;"
+    "    if (st.transform && st.transform !== 'none') return true;"
+    "    if (st.filter && st.filter !== 'none') return true;"
+    "    if (st.perspective && st.perspective !== 'none') return true;"
+    "    if (st.contain && /\\b(paint|layout|strict|content)\\b/.test(st.contain)) return true;"
+    "    return false;"
+    "  };"
+    "  const EPS = 0.5;"
+    "  const nodeSt = win.getComputedStyle(node);"
+    "  let seekingFixedCB = !!(nodeSt && nodeSt.position === 'fixed');"
+    "  for (let anc = parentOf(node); anc; anc = parentOf(anc)) {"
+    "    if (anc === rootEl || anc === scrollingEl) break;"
+    "    const st = win.getComputedStyle(anc);"
+    "    if (!st || st.display === 'contents') continue;"
+    "    if (seekingFixedCB) {"
+    "      if (!isFixedCB(st)) continue;"
+    "      seekingFixedCB = false;"
+    "    }"
+    "    const cx = clip.has(st.overflowX);"
+    "    const cy = clip.has(st.overflowY);"
+    "    if (cx || cy) {"
+    "      const b = anc.getBoundingClientRect();"
+    "      if (cx) {"
+    "        const cl = b.left + (anc.clientLeft || 0);"
+    "        if (r.left < cl - EPS || r.right > cl + anc.clientWidth + EPS) return true;"
+    "      }"
+    "      if (cy) {"
+    "        const ct = b.top + (anc.clientTop || 0);"
+    "        if (r.top < ct - EPS || r.bottom > ct + anc.clientHeight + EPS) return true;"
+    "      }"
+    "    }"
+    "    if (st.position === 'fixed') seekingFixedCB = true;"
+    "  }"
+    "  return false;"
+    "}"
+)
+
+#: Utility-world Xray-safe fallback for engines whose `Page.scrollIntoViewIfNeeded`
+#: only checks the frame viewport and misses elements clipped by an overflow
+#: ancestor container. Leaves unclipped elements untouched.
+_SCROLL_CLIPPED_INTO_VIEW_JS = (
+    "(el, rect) => {"
+    "  const node = el && el.nodeType === 1 ? el : el && el.parentElement;"
+    "  if (!node || !node.isConnected) return false;"
+    "  const doc = node.ownerDocument;"
+    "  const win = doc && doc.defaultView;"
+    "  if (!win) return false;"
+    "  const rootEl = doc.documentElement;"
+    "  const scrollingEl = doc.scrollingElement;"
+    "  const clip = new Set(['auto', 'scroll', 'hidden', 'clip']);"
+    "  const parentOf = (n) => {"
+    "    if (n.assignedSlot) return n.assignedSlot;"
+    "    if (n.parentElement) return n.parentElement;"
+    "    const root = typeof n.getRootNode === 'function' ? n.getRootNode() : null;"
+    "    return root && root !== doc && root.host ? root.host : null;"
+    "  };"
+    "  const isFixedCB = (st) => {"
+    "    if (!st) return false;"
+    "    if (st.transform && st.transform !== 'none') return true;"
+    "    if (st.filter && st.filter !== 'none') return true;"
+    "    if (st.perspective && st.perspective !== 'none') return true;"
+    "    if (st.contain && /\\b(paint|layout|strict|content)\\b/.test(st.contain)) return true;"
+    "    return false;"
+    "  };"
+    "  const EPS = 0.5;"
+    "  const isClipped = () => {"
+    "    const box = node.getBoundingClientRect();"
+    "    if (!box || (box.width === 0 && box.height === 0)) return false;"
+    "    const r = rect ? {"
+    "      left: box.left + rect.x,"
+    "      top: box.top + rect.y,"
+    "      right: box.left + rect.x + (rect.width || 0),"
+    "      bottom: box.top + rect.y + (rect.height || 0),"
+    "    } : {"
+    "      left: box.left + box.width / 2,"
+    "      top: box.top + box.height / 2,"
+    "      right: box.left + box.width / 2,"
+    "      bottom: box.top + box.height / 2,"
+    "    };"
+    "    const nodeSt = win.getComputedStyle(node);"
+    "    let seekingFixedCB = !!(nodeSt && nodeSt.position === 'fixed');"
+    "    for (let anc = parentOf(node); anc; anc = parentOf(anc)) {"
+    "      if (anc === rootEl || anc === scrollingEl) break;"
+    "      const st = win.getComputedStyle(anc);"
+    "      if (!st || st.display === 'contents') continue;"
+    "      if (seekingFixedCB) {"
+    "        if (!isFixedCB(st)) continue;"
+    "        seekingFixedCB = false;"
+    "      }"
+    "      const cx = clip.has(st.overflowX);"
+    "      const cy = clip.has(st.overflowY);"
+    "      if (cx || cy) {"
+    "        const b = anc.getBoundingClientRect();"
+    "        if (cx) {"
+    "          const cl = b.left + (anc.clientLeft || 0);"
+    "          if (r.left < cl - EPS || r.right > cl + anc.clientWidth + EPS) return true;"
+    "        }"
+    "        if (cy) {"
+    "          const ct = b.top + (anc.clientTop || 0);"
+    "          if (r.top < ct - EPS || r.bottom > ct + anc.clientHeight + EPS) return true;"
+    "        }"
+    "      }"
+    "      if (st.position === 'fixed') seekingFixedCB = true;"
+    "    }"
+    "    return false;"
+    "  };"
+    "  if (!isClipped()) return false;"
+    "  node.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});"
+    "  if (rect) {"
+    "    const nodeSt = win.getComputedStyle(node);"
+    "    let seekingFixedCB = !!(nodeSt && nodeSt.position === 'fixed');"
+    "    for (let anc = parentOf(node); anc; anc = parentOf(anc)) {"
+    "      if (anc === rootEl || anc === scrollingEl) break;"
+    "      const st = win.getComputedStyle(anc);"
+    "      if (!st || st.display === 'contents') continue;"
+    "      if (seekingFixedCB) {"
+    "        if (!isFixedCB(st)) continue;"
+    "        seekingFixedCB = false;"
+    "      }"
+    "      const cx = clip.has(st.overflowX);"
+    "      const cy = clip.has(st.overflowY);"
+    "      if (!cx && !cy) continue;"
+    "      const cur = node.getBoundingClientRect();"
+    "      if (!cur) break;"
+    "      const t = {"
+    "        left: cur.left + rect.x,"
+    "        top: cur.top + rect.y,"
+    "        right: cur.left + rect.x + (rect.width || 0),"
+    "        bottom: cur.top + rect.y + (rect.height || 0),"
+    "      };"
+    "      const b = anc.getBoundingClientRect();"
+    "      const cl = b.left + (anc.clientLeft || 0);"
+    "      const ct = b.top + (anc.clientTop || 0);"
+    "      const dx = cx && (t.left < cl - EPS || t.right > cl + anc.clientWidth + EPS)"
+    "        ? (t.left + t.right) / 2 - (cl + anc.clientWidth / 2) : 0;"
+    "      const dy = cy && (t.top < ct - EPS || t.bottom > ct + anc.clientHeight + EPS)"
+    "        ? (t.top + t.bottom) / 2 - (ct + anc.clientHeight / 2) : 0;"
+    "      if ((dx || dy) && typeof anc.scrollBy === 'function')"
+    "        anc.scrollBy({left: dx, top: dy, behavior: 'instant'});"
+    "      if (st.position === 'fixed') seekingFixedCB = true;"
+    "    }"
+    "  }"
+    "  return true;"
+    "}"
+)
+
+#: Utility-world Xray-safe delta from an element's border quad to its padding
+#: quad in its own frame's CSS pixels. Uses Gecko's native `getBoxQuads` when
+#: available (handles CSS transforms & rotations), falling back to border widths.
+_PADDING_QUAD_DELTA_JS = (
+    "(el) => {"
+    "  const node = el && el.nodeType === 1 ? el : el && el.parentElement;"
+    "  if (!node || !node.isConnected) return null;"
+    "  if (typeof node.getBoxQuads === 'function') {"
+    "    const bq = node.getBoxQuads({box: 'border'});"
+    "    const pq = node.getBoxQuads({box: 'padding'});"
+    "    if (bq && bq.length && pq && pq.length) {"
+    "      const b = bq[0], p = pq[0];"
+    "      return {"
+    "        dp1x: p.p1.x - b.p1.x, dp1y: p.p1.y - b.p1.y,"
+    "        dp2x: p.p2.x - b.p2.x, dp2y: p.p2.y - b.p2.y,"
+    "        dp3x: p.p3.x - b.p3.x, dp3y: p.p3.y - b.p3.y,"
+    "        dp4x: p.p4.x - b.p4.x, dp4y: p.p4.y - b.p4.y,"
+    "      };"
+    "    }"
+    "  }"
+    "  const doc = node.ownerDocument;"
+    "  const win = doc && doc.defaultView;"
+    "  const st = win && win.getComputedStyle ? win.getComputedStyle(node) : null;"
+    "  const bl = node.clientLeft || (st ? parseFloat(st.borderLeftWidth) || 0 : 0);"
+    "  const bt = node.clientTop || (st ? parseFloat(st.borderTopWidth) || 0 : 0);"
+    "  const br = st ? parseFloat(st.borderRightWidth) || 0 : 0;"
+    "  const bb = st ? parseFloat(st.borderBottomWidth) || 0 : 0;"
+    "  return {"
+    "    dp1x: bl, dp1y: bt,"
+    "    dp2x: -br, dp2y: bt,"
+    "    dp3x: -br, dp3y: -bb,"
+    "    dp4x: bl, dp4y: -bb,"
+    "  };"
+    "}"
+)
+
 
 class InjectedScript:
     """One `InjectedScript` per frame, in the utility world."""
+
+    _crashed = False
+    _quads_box_supported: Optional[bool] = None
 
     def __init__(self, connection, session: str):
         self.c = connection
@@ -194,6 +425,8 @@ class InjectedScript:
         #: Guarded by `_contexts_changed`, which a detach notifies: a wait for a world of a frame that left ends
         #: on it (`_world`).
         self._gone: "OrderedDict[str, None]" = OrderedDict()
+        #: Set on Page.crashed so waits for execution contexts end immediately with TargetClosedError("Page crashed").
+        self._crashed = False
         #: frameId -> (executionContextId it was built in, objectId)
         #:
         #: ⛔ THE CONTEXT IS PART OF THE KEY, AND IT IS NOT BOOKKEEPING: it is
@@ -231,6 +464,10 @@ class InjectedScript:
         #: replaces the engine's list, so two changes sent in the other order
         #: would leave the engine with the first one's list.
         self._scripts_lock = threading.Lock()
+        #: Whether the engine's `Page.getContentQuads` accepts the optional
+        #: `box` parameter (Chromium CDP bridge and S7 Firefox do; sealed r2
+        #: Firefox refuses undeclared fields via closed-world `checkScheme`).
+        self._quads_box_supported: Optional[bool] = None
         # ⛔ Registered on the connection's list, never chained onto whoever
         # was there before: see the note in `Connection._listeners`.
         connection.add_listener(self._route)
@@ -243,6 +480,12 @@ class InjectedScript:
     def detach(self) -> None:
         """Stop listening. Called when the page this belongs to goes away."""
         self.c.remove_listener(self._route)
+
+    def clear_crashed(self) -> None:
+        """Clear the crashed flag when a recovery navigation starts or commits."""
+        with self._contexts_changed:
+            self._crashed = False
+            self._contexts_changed.notify_all()
 
     def _on_frame_detached(self, frame_id: Optional[str]) -> None:
         """The frame left: what this holds of it goes, and every wait for one of its worlds ends."""
@@ -262,8 +505,13 @@ class InjectedScript:
         if method == "Runtime.executionContextCreated":
             aux = p.get("auxData") or {}
             with self._contexts_changed:
+                self._crashed = False
                 self.contexts[(aux.get("frameId"), aux.get("name") or "")] = \
                     p["executionContextId"]
+                self._contexts_changed.notify_all()
+        elif method == "Page.crashed":
+            with self._contexts_changed:
+                self._crashed = True
                 self._contexts_changed.notify_all()
         elif method == "Page.frameAttached":
             # The same id announced again (the iframe of a crashed process navigates anew) is a frame again.
@@ -351,6 +599,22 @@ class InjectedScript:
                 self._init_scripts.remove(source)
                 self._push_scripts()
 
+    def _classify_protocol_error(self, method: str, params: dict,
+                                 exc: ProtocolError) -> None:
+        msg = str(exc)
+        if "is disposed." in msg:
+            context = params.get("executionContextId")
+            if context is not None:
+                self._forget_context(context)
+            raise FrameDetached("Frame was detached") from exc
+        if not any(shape in msg for shape in _CONTEXT_GONE):
+            raise exc
+        context = params.get("executionContextId")
+        self._forget_context(context)
+        raise ContextDestroyed(
+            "Execution context was destroyed, most likely because of a "
+            "navigation (%s, context %s)" % (method, context)) from exc
+
     def _send_in(self, method: str, params: dict, *,
                  timeout: Optional[float]) -> Any:
         """Every command aimed at ONE execution context goes through here.
@@ -369,13 +633,7 @@ class InjectedScript:
         except ReplyTimeout:
             raise
         except ProtocolError as exc:
-            if not any(shape in str(exc) for shape in _CONTEXT_GONE):
-                raise
-            context = params.get("executionContextId")
-            self._forget_context(context)
-            raise ContextDestroyed(
-                "Execution context was destroyed, most likely because of a "
-                "navigation (%s, context %s)" % (method, context)) from exc
+            self._classify_protocol_error(method, params, exc)
 
     def _forget_context(self, context: Any) -> None:
         for k in [k for k, v in self.contexts.items() if v == context]:
@@ -441,6 +699,8 @@ class InjectedScript:
         key = (frame_id, world)
         with self._contexts_changed:
             while True:
+                if self._crashed:
+                    raise TargetClosedError("Page crashed")
                 if frame_id in self._gone:
                     raise FrameDetached("Frame was detached: %s is not attached "
                                         "to the page" % frame_id)
@@ -483,6 +743,13 @@ class InjectedScript:
                 self.context_id(frame_id, timeout=deadline.left()),
                 expression, by_value=by_value, timeout=deadline.left())
         return self.in_current_world(attempt, timeout=timeout)
+
+    def evaluate_in_utility(self, frame_id: str, expression: str, *,
+                            by_value: bool = True,
+                            timeout: Optional[float] = 30.0) -> Any:
+        """Evaluate `expression` in the frame's isolated utility world."""
+        return self.evaluate(frame_id, expression, by_value=by_value,
+                             timeout=timeout)
 
     def _evaluate_in(self, context: str, expression: str, *, by_value: bool,
                      timeout: Optional[float]) -> Any:
@@ -686,7 +953,9 @@ class InjectedScript:
             self.release(context, remote["objectId"])
         return None
 
-    def query_selector_all(self, frame_id: str, selector: str) -> list:
+    def query_selector_all(self, frame_id: str, selector: str,
+                           *, root: Optional[str] = None,
+                           timeout: Optional[float] = 30.0) -> list:
         """Every match, as a list of objectIds the caller must dispose.
 
         ⛔ IT RETURNS HANDLES, AND EACH ONE HOLDS A DOM NODE ALIVE. A page with
@@ -694,17 +963,42 @@ class InjectedScript:
         disposed, which is a leak that grows with the page and not with the
         code. The caller owns them; there is no scope here that could.
         """
-        count = self.count(frame_id, selector)
-        ids = []
-        for index in range(count):
-            object_id = self.call(
-                frame_id,
-                "(injected, sel, i) => injected.querySelectorAll("
-                "injected.parseSelector(sel), document)[i]",
-                selector, index, by_value=False)
-            if object_id:
-                ids.append(object_id)
-        return ids
+        def attempt(deadline):
+            script = self.handle(frame_id)
+            context = self._handle[frame_id][0]
+            if root is None:
+                decl = ("(injected, sel) => injected.querySelectorAll("
+                        "injected.parseSelector(sel), document)")
+                args = [{"objectId": script}, {"value": selector}]
+            else:
+                decl = ("(injected, root, sel) => injected.querySelectorAll("
+                        "injected.parseSelector(sel), root)")
+                args = [{"objectId": script}, {"objectId": root},
+                        {"value": selector}]
+            found = self._result(self._send_in(
+                "Runtime.callFunction",
+                {"executionContextId": context,
+                 "functionDeclaration": decl,
+                 "args": args,
+                 "returnByValue": False},
+                timeout=deadline.left())).get("objectId")
+            if not found:
+                return []
+            try:
+                places = self.properties(context, found)
+                indexed = sorted(
+                    (int(place["name"]), place["value"].get("objectId"))
+                    for place in places
+                    if place["name"].isdigit()
+                    and isinstance(place.get("value"), dict)
+                )
+                return [oid for _, oid in indexed if oid]
+            finally:
+                self.release(context, found)
+
+        if root is not None:
+            return attempt(Deadline(timeout))
+        return self.in_current_world(attempt, timeout=timeout)
 
     def scroll_into_view(self, frame_id: str, element: str,
                          rect: Optional[dict] = None) -> None:
@@ -725,6 +1019,39 @@ class InjectedScript:
             params["rect"] = rect
         self.c.send("Page.scrollIntoViewIfNeeded", params,
                     session=self.session)
+        ctx = self.contexts.get((frame_id, UTILITY_WORLD))
+        if ctx is None:
+            return
+        try:
+            self._result(self._send_in(
+                "Runtime.callFunction",
+                {"executionContextId": ctx,
+                 "functionDeclaration": _SCROLL_CLIPPED_INTO_VIEW_JS,
+                 "args": [{"objectId": element}, {"value": rect}],
+                 "returnByValue": True},
+                timeout=None))
+        except (ContextDestroyed, EvaluationError, ProtocolError):
+            pass
+
+    def is_clipped_by_scroll_container(self, frame_id: str, element: str,
+                                       rect: Optional[dict] = None) -> bool:
+        """True when `element` (or `rect` inside it) is clipped by an ancestor
+        with `overflow: auto/scroll/hidden/clip`, even if its window coordinates
+        lie inside the main viewport."""
+        ctx = self.contexts.get((frame_id, UTILITY_WORLD))
+        if ctx is None:
+            return False
+        try:
+            r = self._result(self._send_in(
+                "Runtime.callFunction",
+                {"executionContextId": ctx,
+                 "functionDeclaration": _CLIPPED_BY_SCROLL_CONTAINER_JS,
+                 "args": [{"objectId": element}, {"value": rect}],
+                 "returnByValue": True},
+                timeout=None))
+            return bool(r.get("value"))
+        except (ContextDestroyed, EvaluationError, ProtocolError):
+            return False
 
     def frame_origin(self, frame_id: str) -> dict:
         """Where this frame's viewport starts, in the css pixels of the MAIN
@@ -840,11 +1167,17 @@ class InjectedScript:
         after a navigation, on pages that replace themselves ([B282]).
         """
         self._check_read(what, args)
+        read_fn = (
+            "(injected, el) => (el && el.nodeType === 1"
+            " && el.namespaceURI === 'http://www.w3.org/1999/xhtml'"
+            " ? (el.innerText || '') : '')"
+            if what == "innerText" else _READS[what]
+        )
         return self.call(
             frame_id,
             "(injected, sel, ...args) => injected.querySelectorAll("
             "  injected.parseSelector(sel), document)"
-            "  .map(el => (%s)(injected, el, ...args))" % _READS[what],
+            "  .map(el => (%s)(injected, el, ...args))" % read_fn,
             selector, *args, timeout=timeout) or []
 
     def _check_read(self, what: str, args: tuple) -> None:
@@ -864,7 +1197,7 @@ class InjectedScript:
     #: its code and not assumed. Asking for one outside this set
     #: silently returns a value that means nothing.
     KNOWN_STATES = ("visible", "hidden", "enabled", "disabled", "editable",
-                    "checked", "unchecked", "indeterminate")
+                    "checked", "unchecked", "indeterminate", "non-inert")
 
     def element_state(self, frame_id: str, element: str, state: str) -> bool:
         """`is_visible`, `is_enabled`, `is_checked` and their siblings."""
@@ -900,58 +1233,52 @@ class InjectedScript:
     def title(self, frame_id: str) -> str:
         return self.evaluate(frame_id, "document.title")
 
-    def content(self, frame_id: str) -> str:
-        """`page.content()`, INCLUDING shadow roots - open and closed.
+    def content(self, frame_id: str, *, include_shadow: bool = False) -> str:
+        """`page.content()`: document doctype plus root element outer HTML,
+        optionally serializing open and closed shadow roots when
+        `include_shadow=True`.
 
-        ⛔ THIS IS A DELIBERATE DIVERGENCE FROM UPSTREAM PLAYWRIGHT, and it is
-        the whole point of owning the client. Upstream serialises with
-        `documentElement.outerHTML`, which walks the light DOM only: every
-        shadow root, open or closed, comes back as an empty host element. A
-        `content()` that silently omits half the document is the defect, not
-        the contract - and closed roots are exactly where the interesting parts
-        of a hostile page live.
+        With `include_shadow=False` (default, matching Playwright), returns
+        `doctype + documentElement.outerHTML`.
 
-        **HOW, and every piece was measured on the shipped engine on
-        2026-08-27:**
-
-        - `Element.getHTML({serializableShadowRoots, shadowRoots})` exists here
-          and serialises a root as `<template shadowrootmode="closed">`. It only
-          serialises roots it is HANDED, or ones the page marked `serializable`,
-          so the list has to be collected first.
-        - Collecting them is possible because this runs in the UTILITY world,
-          where `element.shadowRoot` answers for a closed root too. That is our
-          C++ patch in `Element::GetShadowRootForBindings`, gated on the
-          ExpandedPrincipal, so the PAGE still gets `null` and nothing about
-          this is observable from content. Measured both ways in the same run.
-        - The walk is recursive: a shadow root can contain hosts of its own,
-          and stopping at depth one would produce a document that looks
-          complete and is not.
-
-        On the probe page: 508 characters against 433 for the `outerHTML` path,
-        and the closed root's text is present in the first and absent in the
-        second.
-
-        ⛔ NO FALLBACK. If `getHTML` is missing the call raises, and that is
-        correct: this package pins its own engine through the seal, so a
-        missing `getHTML` means the engine is not the one we pinned, and
-        quietly returning a document with holes in it would hide that.
+        With `include_shadow=True`, recursively collects open and closed shadow
+        roots from the utility world, serializes them with
+        `Element.getHTML({serializableShadowRoots: true, shadowRoots: roots})`,
+        and wraps the result in the root `<html ...></html>` shell so the root
+        element and its attributes are preserved.
         """
+        doctype_js = (
+            "  const q = (s) => s.includes('\"') ? \"'\" + s + \"'\" : '\"' + s + '\"';"
+            "  const dt = document.doctype;"
+            "  const doctype = dt ? ('<!DOCTYPE ' + dt.name"
+            "    + (dt.publicId ? ' PUBLIC ' + q(dt.publicId) : '')"
+            "    + (!dt.publicId && dt.systemId ? ' SYSTEM' : '')"
+            "    + (dt.systemId ? ' ' + q(dt.systemId) : '')"
+            "    + '>') : '';"
+            "  const el = document.documentElement;"
+            "  if (!el) return doctype;"
+        )
+        if not include_shadow:
+            return self.evaluate(
+                frame_id,
+                "(() => {" + doctype_js + "  return doctype + el.outerHTML; })()")
         return self.evaluate(
             frame_id,
-            "(() => {"
+            "(() => {" + doctype_js +
             "  const roots = [];"
             "  const walk = (root) => {"
-            "    for (const el of root.querySelectorAll('*')) {"
-            "      const sr = el.shadowRoot;"
+            "    for (const node of root.querySelectorAll('*')) {"
+            "      const sr = node.shadowRoot;"
             "      if (sr) { roots.push(sr); walk(sr); }"
             "    }"
             "  };"
             "  walk(document);"
-            "  const doctype = document.doctype"
-            "    ? new XMLSerializer().serializeToString(document.doctype) : '';"
-            "  if (!document.documentElement) return doctype;"
-            "  return doctype + document.documentElement.getHTML("
+            "  const inner = el.getHTML("
             "    {serializableShadowRoots: true, shadowRoots: roots});"
+            "  const shell = el.cloneNode(false).outerHTML;"
+            "  const i = shell.lastIndexOf('</');"
+            "  return doctype + (i >= 0"
+            "    ? shell.slice(0, i) + inner + shell.slice(i) : shell);"
             "})()")
 
     def bounding_box(self, frame_id: str, element: str):
@@ -961,10 +1288,7 @@ class InjectedScript:
         page's `getBoundingClientRect`: that getter belongs to the
         site, and reading it would be accountable.
         """
-        r = self.c.send("Page.getContentQuads",
-                        {"frameId": frame_id, "objectId": element},
-                        session=self.session, timeout=None) or {}
-        quads = r.get("quads") or []
+        quads = self.content_quads(frame_id, element)
         if not quads:
             return None
         points = [p for q in quads
@@ -974,6 +1298,101 @@ class InjectedScript:
         x2 = max(p["x"] for p in points)
         y2 = max(p["y"] for p in points)
         return {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
+
+    def content_quads(self, frame_id: str, element: str, *,
+                      box: Optional[str] = None,
+                      timeout: Optional[float] = None) -> list:
+        """Element quads in main-frame CSS pixels.
+
+        `box=None` or `"border"` returns border-box quads (matching Playwright's
+        `bounding_box()`). `box="padding"` returns padding-box quads (Playwright's
+        reference box for `position={x, y}`): uses `Page.getContentQuads(...,
+        box="padding")` on engines that support it (Chromium CDP bridge and S7
+        Firefox) and falls back cleanly on sealed r2 Firefox via Xray-safe
+        utility-world `getBoxQuads({box: 'padding'})` / `(clientLeft, clientTop)`.
+        """
+        if not box or box == "border":
+            r = self.c.send("Page.getContentQuads",
+                            {"frameId": frame_id, "objectId": element},
+                            session=self.session, timeout=timeout) or {}
+            return list(r.get("quads") or [])
+
+        if self._quads_box_supported is not False:
+            try:
+                r = self.c.send(
+                    "Page.getContentQuads",
+                    {"frameId": frame_id, "objectId": element, "box": box},
+                    session=self.session,
+                    timeout=timeout,
+                ) or {}
+                self._quads_box_supported = True
+                return list(r.get("quads") or [])
+            except ProtocolError as exc:
+                msg = str(exc)
+                if "box" in msg or "scheme" in msg:
+                    self._quads_box_supported = False
+                else:
+                    raise
+
+        quads = self.content_quads(frame_id, element, timeout=timeout)
+        if not quads or box != "padding":
+            return quads
+        ctx = self.contexts.get((frame_id, UTILITY_WORLD))
+        if ctx is None:
+            return quads
+        try:
+            d = self._result(self._send_in(
+                "Runtime.callFunction",
+                {"executionContextId": ctx,
+                 "functionDeclaration": _PADDING_QUAD_DELTA_JS,
+                 "args": [{"objectId": element}],
+                 "returnByValue": True},
+                timeout=timeout)).get("value")
+        except (ContextDestroyed, EvaluationError, ProtocolError):
+            return quads
+        if not isinstance(d, dict):
+            return quads
+        deltas = (
+            (float(d.get("dp1x") or 0.0), float(d.get("dp1y") or 0.0)),
+            (float(d.get("dp2x") or 0.0), float(d.get("dp2y") or 0.0)),
+            (float(d.get("dp3x") or 0.0), float(d.get("dp3y") or 0.0)),
+            (float(d.get("dp4x") or 0.0), float(d.get("dp4y") or 0.0)),
+        )
+        if all(dx == 0.0 and dy == 0.0 for dx, dy in deltas):
+            return quads
+        ex_x, ex_y, ey_x, ey_y = 1.0, 0.0, 0.0, 1.0
+        try:
+            origin = self.frame_origin(frame_id) or {}
+            ex = origin.get("ex") or {}
+            ey = origin.get("ey") or {}
+            if ex and ey:
+                ex_x = float(ex.get("x", 1.0))
+                ex_y = float(ex.get("y", 0.0))
+                ey_x = float(ey.get("x", 0.0))
+                ey_y = float(ey.get("y", 1.0))
+        except (ProtocolError, ReplyTimeout):
+            pass
+        q0 = quads[0]
+        shifted = {}
+        for key, (dx, dy) in zip(("p1", "p2", "p3", "p4"), deltas):
+            pt = q0[key]
+            shifted[key] = {
+                "x": float(pt["x"]) + dx * ex_x + dy * ey_x,
+                "y": float(pt["y"]) + dx * ex_y + dy * ey_y,
+            }
+        return [shifted, *quads[1:]]
+
+    def padding_box_origin(self, frame_id: str, element: str, *,
+                           timeout: Optional[float] = None):
+        """Top-left `(x, y)` of `element`'s padding box in main-frame CSS pixels,
+        or None when the element has no quad."""
+        quads = self.content_quads(frame_id, element, box="padding", timeout=timeout)
+        if not quads:
+            return None
+        q = quads[0]
+        pts = (q["p1"], q["p2"], q["p3"], q["p4"])
+        return (min(float(p["x"]) for p in pts),
+                min(float(p["y"]) for p in pts))
 
     def frame_of_context(self, context_id: str):
         """Which frame owns this execution context, or None.
@@ -1142,6 +1561,169 @@ class InjectedScript:
             timeout=None) or {}
         return ((answer.get("remoteObject") or {}).get("objectId")) or None
 
+    _ARRAY_CHUNK_SIZE = 4096
+
+    def nodes_to_caller(self, frame_id: str, elements, *,
+                        batch_size: int = 256) -> list:
+        """Carry a sequence of nodes from the utility world into the caller's
+        world, pipelining `Page.adoptNode` in bounded windows when the
+        connection supports `send_async`."""
+        items = list(elements)
+        if not items:
+            return []
+        context = self.caller_context(frame_id)
+        send_async = getattr(self.c, "send_async", None)
+        if len(items) == 1 or not callable(send_async):
+            out = []
+            try:
+                for element in items:
+                    answer = self._send_in(
+                        "Page.adoptNode",
+                        {"frameId": frame_id,
+                         "executionContextId": context,
+                         "objectId": element},
+                        timeout=None) or {}
+                    out.append(
+                        ((answer.get("remoteObject") or {}).get("objectId"))
+                        or None)
+            except BaseException:
+                self.release_many(context, out)
+                raise
+            return out
+
+        limit = max(1, int(batch_size))
+        if not isinstance(self.c, Connection):
+            limit = min(limit, 32)
+        out = []
+        try:
+            for start in range(0, len(items), limit):
+                chunk = items[start:start + limit]
+                pending = []
+                for element in chunk:
+                    params = {"frameId": frame_id,
+                              "executionContextId": context,
+                              "objectId": element}
+                    pending.append((params, send_async(
+                        "Page.adoptNode", params, session=self.session)))
+                first_error = None
+                for params, reply in pending:
+                    try:
+                        answer = reply.wait(timeout=None)[0] or {}
+                    except ProtocolError as exc:
+                        if first_error is None:
+                            try:
+                                self._classify_protocol_error(
+                                    "Page.adoptNode", params, exc)
+                            except BaseException as classified:
+                                first_error = classified
+                        continue
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                    out.append(
+                        ((answer.get("remoteObject") or {}).get("objectId"))
+                        or None)
+                if first_error is not None:
+                    raise first_error
+        except BaseException:
+            self.release_many(context, out)
+            raise
+        return out
+
+    def adopt_array_to_caller(self, frame_id: str, elements, *,
+                              batch_size: int = 256) -> Optional[str]:
+        """Adopt a utility-world JS Array `objectId` or a sequence of
+        utility-world node `objectId`s into `frame_id`'s caller world as ONE
+        JS Array `objectId`. Individual adopted node handles are released once
+        placed in the returned Array."""
+        if isinstance(elements, str):
+            util_ctx = self.context_id(frame_id)
+            places = self.properties(util_ctx, elements)
+            indexed = sorted(
+                (int(place["name"]), place["value"].get("objectId"))
+                for place in places
+                if place["name"].isdigit()
+                and isinstance(place.get("value"), dict)
+            )
+            node_ids = [oid for _, oid in indexed if oid]
+            try:
+                return self.adopt_array_to_caller(
+                    frame_id, node_ids, batch_size=batch_size)
+            finally:
+                self.release_many(util_ctx, node_ids)
+
+        node_ids = list(elements)
+        context = self.caller_context(frame_id)
+        if not node_ids:
+            return self.call_raw(
+                context, "() => []", [], by_value=False, timeout=None
+            ).get("objectId")
+        adopted = self.nodes_to_caller(
+            frame_id, node_ids, batch_size=batch_size)
+        if any(copy is None for copy in adopted):
+            self.release_many(context, adopted)
+            return None
+        array_oid = None
+        try:
+            first_chunk = adopted[:self._ARRAY_CHUNK_SIZE]
+            array_oid = self.call_raw(
+                context, "(...a) => a",
+                [{"objectId": oid} for oid in first_chunk],
+                by_value=False, timeout=None
+            ).get("objectId")
+            for start in range(self._ARRAY_CHUNK_SIZE, len(adopted),
+                               self._ARRAY_CHUNK_SIZE):
+                chunk = adopted[start:start + self._ARRAY_CHUNK_SIZE]
+                self.call_raw(
+                    context, "(arr, ...a) => { arr.push(...a); }",
+                    [{"objectId": array_oid}]
+                    + [{"objectId": oid} for oid in chunk],
+                    by_value=True, timeout=None)
+            return array_oid
+        except BaseException:
+            if array_oid:
+                self.release(context, array_oid)
+            raise
+        finally:
+            self.release_many(context, adopted)
+
+    def eval_on_selector_all_in_caller(
+        self,
+        frame_id: str,
+        selector: str,
+        fn_src: str,
+        arg_value: Any = None,
+        *,
+        root_id: Optional[str] = None,
+        by_value: bool = True,
+        timeout: Optional[float] = 30.0,
+    ) -> Any:
+        """Query all matching elements in the utility world, adopt them as one
+        Array in `frame_id`'s caller world, and invoke `fn_src(elements, arg)`
+        once in the caller's world."""
+        deadline = Deadline(timeout)
+        ids = self.query_selector_all(
+            frame_id, selector, root=root_id, timeout=deadline.left())
+        context = self.caller_context(frame_id, timeout=deadline.left())
+        array_oid = None
+        try:
+            array_oid = self.adopt_array_to_caller(frame_id, ids)
+            if array_oid is None:
+                raise EvaluationError("Element is not attached to the DOM")
+            remote = self.call_raw(
+                context,
+                "(elements, arg) => (%s)(elements, arg)" % fn_src,
+                [{"objectId": array_oid}, {"value": arg_value}],
+                by_value=by_value,
+                timeout=deadline.left(),
+            )
+            return remote.get("value") if by_value else remote
+        finally:
+            if array_oid:
+                self.release(context, array_oid)
+            self.dispose_many(frame_id, ids)
+
     def release(self, context_id: str, object_id: str) -> None:
         """`Runtime.disposeObject` in an explicit context. Never raises."""
         try:
@@ -1151,3 +1733,31 @@ class InjectedScript:
                         session=self.session)
         except Exception:
             pass
+
+    def release_many(self, context_id: str, object_ids) -> None:
+        """`Runtime.disposeObject` for every non-empty id in an explicit
+        context. Never raises."""
+        for object_id in object_ids:
+            if not object_id:
+                continue
+            try:
+                self.c.post("Runtime.disposeObject",
+                            {"executionContextId": context_id,
+                             "objectId": object_id},
+                            session=self.session)
+            except Exception:
+                pass
+
+    def dispose_many(self, frame_id: str, elements) -> None:
+        """Dispose many utility-world objectIds in `frame_id`, resolving the
+        utility context once. Never raises."""
+        items = [el for el in elements if el]
+        if not items:
+            return
+        context = self.contexts.get((frame_id, UTILITY_WORLD))
+        if context is None:
+            try:
+                context = self.context_id(frame_id)
+            except Exception:
+                return
+        self.release_many(context, items)

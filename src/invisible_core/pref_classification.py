@@ -95,11 +95,13 @@ DIMENSIONS: Mapping[str, Tuple[str, ...]] = {
     "dpr": ("layout.css.devPixelsPerPx", P + "screen.frame_border", P + "screen.popup_ui",
             P + "screen.popup_client_top"),
     "cores": (P + "hw_concurrency",),
-    "audio": (P + "audio.sample_rate", P + "audio.output_latency_ms", P + "audio.max_channel_count"),
+    "audio": (P + "audio.sample_rate", P + "audio.output_latency_ms",
+              P + "audio.output_latency_frames", P + "audio.max_channel_count"),
     "codecs": ("media.av1.enabled", "media.encoder.webm.enabled", "media.mp4.enabled", "media.webm.enabled",
                P + "media.decode_support"),
     "dark_theme": ("ui.systemUsesDarkTheme", "layout.css.prefers-color-scheme.content-override"),
     "render_noise": (P + "fpp.hw_seed",),
+    "windows_version": (P + "os.windows_version",),
 }
 
 #: dimension -> a prefix: every pref under it is a function of the dimension's own prefs, checked as one group.
@@ -138,6 +140,10 @@ DERIVED: Mapping[str, Derivation] = {
         "screen_panel",
         lambda profile: profile.screen.device_height,
         "the height of the whole panel in device pixels, the work area and the taskbar: the panel's own height"),
+    P + "media.decoding_info": Derivation(
+        "gfx_device",
+        lambda profile: _prefs.decoding_info_for_profile(profile),
+        "AV1 hardware-decode powerEfficient follows the persona's real GPU device"),
 }
 
 #: The locale and the zone are not seed dimensions (they come from the exit), so a sample uses one value of each.

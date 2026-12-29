@@ -236,7 +236,7 @@ def test_a_point_that_was_never_the_element_still_refuses_without_pressing():
     page.hittable = False
     actions = _actions(page)
 
-    with pytest.raises(ElementNotActionable, match="landed elsewhere"):
+    with pytest.raises(ElementNotActionable, match="intercepts pointer events"):
         actions.click("#b", timeout=0.3)
 
     assert page.presses == 0, "it pressed a point that belonged to something else"

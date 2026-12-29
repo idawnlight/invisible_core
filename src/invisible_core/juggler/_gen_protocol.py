@@ -188,6 +188,8 @@ def parse_type_expr(expr: str, tables: dict) -> dict:
         if m.group(1) not in COMBINATORS:
             raise SystemExit("unexpected combinator: t.%s" % m.group(1))
         return {"k": m.group(1)}
+    if e == "tBoolOrZeroOne":
+        return {"k": "Any"}
     m = re.match(r"(\w+)\.(\w+)\s*$", e)
     if m and m.group(1) in tables and m.group(2) in tables[m.group(1)]:
         return dict(tables[m.group(1)][m.group(2)], ref="%s.%s" % m.groups())

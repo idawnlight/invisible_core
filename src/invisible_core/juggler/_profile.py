@@ -19,9 +19,10 @@ import pathlib
 import shutil
 from typing import Dict, Mapping, Optional
 
-from .._engine_env import AWAY_PREFIX
+from .._engine_env import AWAY_PREFIX, ensure_writable_home
 from .._owned_dirs import owned_dir, release_owned_dir, sweep_owned_dirs
 from .._offloop import off_the_loop
+from .._paths import validate_profile_dir
 from ..process import TOKEN_VAR, SessionToken, reap_session
 
 #: The session directories, named `<prefix><pid>_<random>` (`_owned_dirs`).
@@ -84,6 +85,8 @@ class SessionFiles:
 
     def __init__(self, profile_dir: Optional[str] = None,
                  env: Optional[Mapping[str, str]] = None) -> None:
+        if profile_dir is not None:
+            validate_profile_dir(profile_dir)
         base = dict(os.environ if env is None else env)
         self.token = SessionToken(base.get(TOKEN_VAR, ""))
         self.owns_profile = profile_dir is None
@@ -95,6 +98,7 @@ class SessionFiles:
             remove_profile(self.tmp)
             raise
         self.env = dict(base, TMP=self.tmp, TEMP=self.tmp, TMPDIR=self.tmp)
+        ensure_writable_home(self.env, root=self.tmp)
 
     def remove(self) -> None:
         """End what still carries the session's token, then remove the

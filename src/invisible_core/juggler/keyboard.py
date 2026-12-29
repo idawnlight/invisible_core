@@ -32,12 +32,15 @@ and rewritten.
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from typing import Optional
 
 from .. import _floats
 from ._graphemes import graphemes
 from ._stroke import Stroke
+from . import protocol as _protocol
+from .connection import ProtocolError
 from .keylayout import LAYOUT
 from .keylayouts_windows import LOCALE_KEYBOARDS, LOCALE_KLID
 from .keylayouts_windows import LAYOUTS as WINDOWS_LAYOUTS
@@ -326,6 +329,7 @@ class Keyboard:
         #: The codes `down` sent as the lowercase key of a shortcut (see `_shortcut_letter`), so `up` of the same
         #: name releases that key even if Control was let go first.
         self._lowered: set = set()
+        self._layout_lock = threading.RLock()
         #: The input profiles this persona has (`profiles_for`), the first one
         #: active: which key a character is, and with which modifiers. Windows'
         #: own form (LANGID:KLID joined by semicolons), or KLIDs joined by
@@ -337,23 +341,7 @@ class Keyboard:
         #: keyboard of the same language (msctf's defaults with no Toggle
         #: values). Windows keeps one active keyboard per language, and so does
         #: this class. Only a character no keyboard has is inserted as text.
-        self.profiles = _parse_profiles(layout)
-        self.layouts = [klid for _lang, klid in self.profiles]
-        self._closures = [closure_for(l) for l in self.layouts]
-        self._languages = list(dict.fromkeys(lang for lang, _klid in self.profiles))
-        #: The active keyboard of each language, as Windows remembers it.
-        self._current = {lang: next(i for i, (l, _k) in enumerate(self.profiles) if l == lang)
-                         for lang in self._languages}
-        self._active = 0
-        #: ⛔ AN OPEN CASE, DECLARED: a right-to-left system. msctf gives the
-        #: switch between keyboards of one language no shortcut when
-        #: SM_MIDEASTENABLED is set, and what sets it is not yet known (the
-        #: bit of gpsi->dwSRVIFlags; win32k's RTL test reads the UI language).
-        #: Until it is, a persona whose language is written right to left
-        #: never switches keyboard inside a language: a character only another
-        #: keyboard of the same language has is inserted as text.
-        first = int(self.profiles[0][0], 16)
-        self._intra_switch = not ((first & 0x3FF) in _RTL_PRIMARY or first in _RTL_LANGIDS)
+        self.set_layout(layout)
         #: ⛔ THE RHYTHM HAS AN OWNER NOW, and this is it.
         #:
         #: A keypress used to be two protocol messages back to back, so a page
@@ -389,22 +377,53 @@ class Keyboard:
         self._stroke = None
         self._at = 0.0
         self._mark = 0.0
+        #: Flipped to True per-instance if an older engine rejects timing fields on Page.insertText.
+        self._insert_text_legacy = False
 
     # ── the resolution ──────────────────────────────────────────────────────
+    def set_layout(self, layout) -> None:
+        """Replace this keyboard's Windows input profiles / layouts atomically."""
+        profiles = _parse_profiles(layout)
+        layouts = [klid for _lang, klid in profiles]
+        closures = [closure_for(l) for l in layouts]
+        languages = list(dict.fromkeys(lang for lang, _klid in profiles))
+        current = {lang: next(i for i, (l, _k) in enumerate(profiles) if l == lang)
+                   for lang in languages}
+        #: ⛔ AN OPEN CASE, DECLARED: a right-to-left system. msctf gives the
+        #: switch between keyboards of one language no shortcut when
+        #: SM_MIDEASTENABLED is set, and what sets it is not yet known (the
+        #: bit of gpsi->dwSRVIFlags; win32k's RTL test reads the UI language).
+        #: Until it is, a persona whose language is written right to left
+        #: never switches keyboard inside a language: a character only another
+        #: keyboard of the same language has is inserted as text.
+        first = int(profiles[0][0], 16)
+        intra_switch = not ((first & 0x3FF) in _RTL_PRIMARY or first in _RTL_LANGIDS)
+        with self._layout_lock:
+            self.profiles = profiles
+            self.layouts = layouts
+            self._closures = closures
+            self._languages = languages
+            self._current = current
+            self._active = 0
+            self._intra_switch = intra_switch
+
     @property
     def layout(self) -> str:
         """The active keyboard."""
-        return self.layouts[self._active]
+        with self._layout_lock:
+            return self.layouts[self._active]
 
     @property
     def _closure(self) -> dict:
-        return self._closures[self._active]
+        with self._layout_lock:
+            return self._closures[self._active]
 
     def _reachable(self, board: int, current: dict) -> bool:
         """Whether a user can make `board` active: always, unless switching
         inside a language has no shortcut (the open right-to-left case), when
         only each language's active keyboard is reachable."""
-        return self._intra_switch or current[self.profiles[board][0]] == board
+        with self._layout_lock:
+            return self._intra_switch or current[self.profiles[board][0]] == board
 
     def _keyboard_of(self, name: str, active: int, current: Optional[dict] = None) -> Optional[int]:
         """Which keyboard `name` is typed on with `active` the active one: the
@@ -412,20 +431,25 @@ class Keyboard:
         presses, as a user goes (back to Armenian, a letter both Armenian
         keyboards have is typed on the one Armenian was left on), Windows' order
         breaking a tie; None when none has it."""
-        current = self._current if current is None else current
-        if name in self._closures[active]:
-            return active
-        best = None
-        for i, closure in enumerate(self._closures):
-            if name in closure and self._reachable(i, current):
-                alt, ctrl, _a, _c = self._steps(i, active, current)
-                if best is None or alt + ctrl < best[0]:
-                    best = (alt + ctrl, i)
-        return None if best is None else best[1]
+        with self._layout_lock:
+            if active < 0 or active >= len(self._closures):
+                active = self._active
+            current = self._current if current is None else current
+            if name in self._closures[active]:
+                return active
+            best = None
+            for i, closure in enumerate(self._closures):
+                if name in closure and self._reachable(i, current):
+                    alt, ctrl, _a, _c = self._steps(i, active, current)
+                    if best is None or alt + ctrl < best[0]:
+                        best = (alt + ctrl, i)
+            return None if best is None else best[1]
 
     def _switch_for(self, name: str) -> None:
         """Make active the keyboard `name` is typed on, when it is another."""
-        self._switch_to(self._keyboard_of(name, self._active))
+        with self._layout_lock:
+            target = self._keyboard_of(name, self._active)
+        self._switch_to(target)
 
     def _chord(self, first: str) -> None:
         """`first` + left Shift, pressed and released with this hand's timing:
@@ -445,26 +469,28 @@ class Keyboard:
         the state after: languages step forward in their order, the keyboards
         of one language in theirs, and a language comes back on the keyboard it
         was left on."""
-        lang = self.profiles[board][0]
-        alt = 0
-        if lang != self.profiles[active][0]:
-            order = self._languages
-            alt = (order.index(lang) - order.index(self.profiles[active][0])) % len(order)
-            active = current[lang]
-        ctrl = 0
-        if active != board:
-            own = [i for i, (l, _k) in enumerate(self.profiles) if l == lang]
-            ctrl = (own.index(board) - own.index(active)) % len(own)
-        current = dict(current, **{lang: board})
-        return alt, ctrl, board, current
+        with self._layout_lock:
+            lang = self.profiles[board][0]
+            alt = 0
+            if lang != self.profiles[active][0]:
+                order = self._languages
+                alt = (order.index(lang) - order.index(self.profiles[active][0])) % len(order)
+                active = current[lang]
+            ctrl = 0
+            if active != board:
+                own = [i for i, (l, _k) in enumerate(self.profiles) if l == lang]
+                ctrl = (own.index(board) - own.index(active)) % len(own)
+            current = dict(current, **{lang: board})
+            return alt, ctrl, board, current
 
     def _switch_to(self, board: Optional[int]) -> None:
         """Make keyboard `board` the active one, the way a user does: left Alt
         + left Shift until its language, then Ctrl + Shift until the keyboard.
         Nothing is sent when it is already the active one."""
-        if board is None or board == self._active:
-            return
-        alt, ctrl, self._active, self._current = self._steps(board, self._active, self._current)
+        with self._layout_lock:
+            if board is None or board == self._active or board < 0 or board >= len(self.profiles):
+                return
+            alt, ctrl, self._active, self._current = self._steps(board, self._active, self._current)
         for _ in range(alt):
             self._chord("AltLeft")
         for _ in range(ctrl):
@@ -500,7 +526,8 @@ class Keyboard:
 
     def describe(self, key: str) -> dict:
         name = "Control" if key == "ControlOrMeta" else key
-        d = self._closure.get(name)
+        with self._layout_lock:
+            d = self._closures[self._active].get(name)
         if d is None:
             raise UnknownKey(
                 "unknown key: %r. Valid names are the layout's `code` "
@@ -580,10 +607,14 @@ class Keyboard:
         self._switch_for(key)
         if self.needs_altgr(key) and "AltGraph" not in self.modifiers:
             self.down("AltGraph")
-            self._implicit_altgr.add(self._closure[key]["code"])
+            altgr_entry = self._closure.get(key)
+            if altgr_entry is not None:
+                self._implicit_altgr.add(altgr_entry["code"])
         if self.needs_shift(key) and "Shift" not in self.modifiers:
             self.down("Shift")
-            self._implicit_shift.add(self._closure[key]["code"])
+            shift_entry = self._closure.get(key)
+            if shift_entry is not None:
+                self._implicit_shift.add(shift_entry["code"])
         d = self.describe(key)
         repeat = d["code"] in self.pressed
         self.pressed.add(d["code"])
@@ -606,9 +637,10 @@ class Keyboard:
 
     def _up(self, key: str) -> None:
         lower = key.lower()
+        lower_code = self._closure.get(lower, {}).get("code")
         if (len(key) == 1 and key.isascii() and key.isupper()
-                and self._closure.get(lower, {}).get("code") in self._lowered):
-            self._lowered.discard(self._closure[lower]["code"])
+                and lower_code in self._lowered):
+            self._lowered.discard(lower_code)
             key = lower
         d = self.describe(key)
         if d["key"] in MODIFIERS:
@@ -764,21 +796,22 @@ class Keyboard:
         plan = self._plan("".join(u[0] for u in units))
         # The keyboard each character is typed on, decided before the first
         # key: the Shift runs below depend on it.
-        boards, active, current = [], self._active, dict(self._current)
-        for ch in units:
-            board = self._keyboard_of(ch, active, current) if len(ch) == 1 else None
-            boards.append(board)
-            if board is not None and board != active:
-                _a, _c, active, current = self._steps(board, active, current)
-        # ⛔ A RUN OF CHARACTERS THAT ONLY EXIST WITH SHIFT IS TYPED UNDER ONE
-        # SHIFT, the way a hand types `ABC` or `!!` (B270). Shift goes down
-        # its lead before the run's first key and comes up its lag after the
-        # run's last; both are taken out of the gaps around the run, so the
-        # per-key rhythm `plan_typing` drew stays what it was.
-        shifted = [board is not None
-                   and bool(self._closures[board][ch].get("needs_shift"))
-                   and "Shift" not in self.modifiers
-                   for ch, board in zip(units, boards)]
+        with self._layout_lock:
+            boards, active, current = [], self._active, dict(self._current)
+            for ch in units:
+                board = self._keyboard_of(ch, active, current) if len(ch) == 1 else None
+                boards.append(board)
+                if board is not None and board != active:
+                    _a, _c, active, current = self._steps(board, active, current)
+            # ⛔ A RUN OF CHARACTERS THAT ONLY EXIST WITH SHIFT IS TYPED UNDER ONE
+            # SHIFT, the way a hand types `ABC` or `!!` (B270). Shift goes down
+            # its lead before the run's first key and comes up its lag after the
+            # run's last; both are taken out of the gaps around the run, so the
+            # per-key rhythm `plan_typing` drew stays what it was.
+            shifted = [board is not None
+                       and bool(self._closures[board][ch].get("needs_shift"))
+                       and "Shift" not in self.modifiers
+                       for ch, board in zip(units, boards)]
         # A run ends where the keyboard changes: the switch is pressed with
         # Shift up.
         starts = [s and (i == 0 or not shifted[i - 1] or boards[i - 1] != boards[i])
@@ -810,11 +843,21 @@ class Keyboard:
                 # A keyboard switch (Alt+Shift, `_switch_to`) is not in the plan: its keys go at this character's turn, after the
                 # event before them, and the key is late by what they take, as it always was; the keys after it are not.
                 self._due(base + start - (lead_at[i] if starts[i] else 0.0))
-                self._switch_to(boards[i])
+                with self._layout_lock:
+                    target_board = boards[i]
+                    if target_board is not None and (
+                        target_board >= len(self._closures) or ch not in self._closures[target_board]
+                    ):
+                        target_board = self._keyboard_of(ch, self._active) if len(ch) == 1 else None
+                self._switch_to(target_board)
                 if starts[i]:
                     self.down("Shift")
-                if boards[i] is not None:
-                    self.press(ch, dwell_ms=dwell_ms, _start_ms=base + start)
+                if target_board is not None:
+                    try:
+                        self.press(ch, dwell_ms=dwell_ms, _start_ms=base + start)
+                    except UnknownKey:
+                        self._due(base + start)
+                        self.insert_text(ch)
                 else:
                     self._due(base + start)
                     self.insert_text(ch)
@@ -858,11 +901,32 @@ class Keyboard:
     def insert_text(self, text: str) -> None:
         """The text goes in without key events. This is what is needed for
         a character that is not on the layout."""
-        # No `stroke` and no `at`: the command does not declare them, and the protocol rejects what it does not declare. Inside a
-        # stroke it still goes at its instant, and its reply is collected with the others. The engine keeps it in the page's one
-        # order of input commands, so it never overtakes a key still waiting for its birth.
-        # ⛔ KNOWN LIMIT: an input event with no key (this one) is born at its delivery, not at the plan's instant: after a stall it
-        # carries the delivery's time, where a key of the same stroke carries the plan's.
-        with self._stroking():
-            self._at = self._mark = max(self._mark, self._at)
-            self._stroke.send("Page.insertText", {"text": text}, self._at, tagged=False)
+        fields = (
+            _protocol.COMMANDS.get("Page.insertText", {})
+            .get("params", {})
+            .get("fields", {})
+        )
+        can_time = (
+            not self._insert_text_legacy
+            and "stroke" in fields
+            and "at" in fields
+        )
+        can_latency = not self._insert_text_legacy and "latency" in fields
+        standalone = self._stroke is None
+        try:
+            with self._stroking():
+                self._at = self._mark = max(self._mark, self._at)
+                params: dict = {"text": text}
+                if can_latency:
+                    self._born(params)
+                self._stroke.send("Page.insertText", params, self._at, tagged=can_time)
+        except ProtocolError as exc:
+            if standalone and (can_time or can_latency) and any(
+                tok in str(exc).lower() for tok in ("stroke", "latency", "unexpected", "unknown", "at")
+            ):
+                self._insert_text_legacy = True
+                with self._stroking():
+                    self._at = self._mark = max(self._mark, self._at)
+                    self._stroke.send("Page.insertText", {"text": text}, self._at, tagged=False)
+            else:
+                raise

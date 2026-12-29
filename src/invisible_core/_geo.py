@@ -24,6 +24,7 @@ cause and the remedy: an explicit IANA zone, or a writable cache.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socket
@@ -31,6 +32,7 @@ import threading
 import time
 import warnings
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, NamedTuple, Optional, Sequence, Union
 from urllib.parse import quote, urlsplit
 # At import, as in prefs.py: zoneinfo resolves its search path from the real
@@ -44,6 +46,35 @@ from . import _proxy, _udp_exit, environment
 from ._geoip_db import ensure_geoip_mmdb, geoip_mmdb_path
 from ._geoposition import DeclaredPosition, position_to_declare
 from ._locale import SessionLocale, _decide
+from ._proxy import (
+    ProxyEndpoint,
+    probe_http_port80_connect,
+    probe_proxy_capabilities,
+    probe_socks5_connect_by_name,
+)
+from ._windows_tz import validate_windows_timezone
+
+_TZ_COUNTRIES_PATH = Path(__file__).resolve().parent / "data" / "timezone_countries.json"
+_TIMEZONE_TO_COUNTRY = MappingProxyType(
+    json.loads(_TZ_COUNTRIES_PATH.read_text(encoding="utf-8"))["zones"]
+)
+
+
+def timezone_to_country(tz: Optional[str]) -> Optional[str]:
+    """Map a canonical IANA timezone name (or common link) to its ISO-3166 alpha-2 country code.
+
+    Returns ``None`` for non-geographical zones (``UTC``, ``GMT``, ``Etc/*``),
+    missing values, or unknown names.
+    """
+    if not isinstance(tz, str):
+        return None
+    name = tz.strip()
+    if not name:
+        return None
+    upper = name.upper()
+    if upper in ("UTC", "GMT", "UCT", "UNIVERSAL", "ZULU", "GREENWICH") or name.startswith("Etc/"):
+        return None
+    return _TIMEZONE_TO_COUNTRY.get(name)
 
 
 def cached_geoip_mmdb_path() -> Optional[Path]:
@@ -857,8 +888,10 @@ class _Egress(NamedTuple):
 
 
 def _egress_country(egress_ip: Optional[str], proxy: Optional[Dict[str, str]],
-                    *, may_discover: bool = True,
-                    discovery_failure: Optional[BaseException] = None) -> Optional[_Egress]:
+                    *,
+                    may_discover: bool = True,
+                    discovery_failure: Optional[BaseException] = None,
+                    timezone: Optional[str] = None) -> Optional[_Egress]:
     """The egress address and country, for ``locale="auto"``; None when the
     country cannot be known.
 
@@ -871,10 +904,17 @@ def _egress_country(egress_ip: Optional[str], proxy: Optional[Dict[str, str]],
     Behind a proxy it reuses the already-discovered ``egress_ip`` (no extra
     round-trip); without a proxy it discovers the host's public IP when it was
     not handed one and ``may_discover`` allows it. On any failure it returns
-    None and says so on stderr; the decision then takes en-US (never breaks
-    launch - locale is cosmetic, unlike timezone which traps a foreign-proxy
-    mismatch).
+    the timezone-derived country when ``timezone`` maps to one (without warning),
+    otherwise returns None and says so on stderr; the decision then takes en-US
+    (never breaks launch - locale is cosmetic, unlike timezone which traps a
+    foreign-proxy mismatch).
     """
+    def _tz_fallback(ip_str: Optional[str]) -> Optional[_Egress]:
+        cc = timezone_to_country(timezone)
+        if cc:
+            return _Egress(ip_str or "", cc)
+        return None
+
     try:
         # ⛔ WHAT THE CALLER ALREADY HAS IS REUSED: `prepare_session_geo` has
         # already paid this round trip and now carries the result even without a
@@ -893,6 +933,9 @@ def _egress_country(egress_ip: Optional[str], proxy: Optional[Dict[str, str]],
         if ip is None and may_discover and not _proxy_is_set(proxy):
             ip = discover_egress_ip(None)
         if ip is None:
+            fallback = _tz_fallback(None)
+            if fallback is not None:
+                return fallback
             why = (f"{type(discovery_failure).__name__}: {discovery_failure}"
                    if discovery_failure is not None
                    else "no egress IP was resolved")
@@ -900,10 +943,16 @@ def _egress_country(egress_ip: Optional[str], proxy: Optional[Dict[str, str]],
             return None
         country = ip_to_country(ip, ensure_geoip_mmdb())
         if country is None:
+            fallback = _tz_fallback(ip)
+            if fallback is not None:
+                return fallback
             _warn_locale_fallback(proxy, f"the geo DB has no country for {ip}")
             return None
         return _Egress(ip, country)
     except Exception as exc:  # noqa: BLE001
+        fallback = _tz_fallback(egress_ip)
+        if fallback is not None:
+            return fallback
         _warn_locale_fallback(proxy, f"{type(exc).__name__}: {exc}")
         return None
 
@@ -984,6 +1033,9 @@ class SessionGeo(NamedTuple):
     #: ``unmeasured``. It travels in the proxy's declaration on the pipe (``configure_proxy(..., udp=)``). ``None``
     #: when nothing was measured: no proxy, or one that is not SOCKS5.
     udp_exit: Optional[str] = None
+    #: Optional measured proxy capabilities (``connect_by_name`` / ``port80_connect``)
+    #: populated when ``prepare_session_geo(..., probe_capabilities=True)`` is requested.
+    proxy_capabilities: Optional[ProxyEndpoint] = None
 
     def geolocation_override(self) -> "Optional[Dict[str, float]]":
         """The ``geolocation`` object of ``Browser.setGeolocationOverride``:
@@ -1031,6 +1083,7 @@ def prepare_session_geo(
     *, seed: Optional[int] = None, udp_stun_servers: Optional[Sequence[str]] = None,
     verify: Union[bool, str] = True,
     probe_egress: bool = True,
+    probe_capabilities: bool = False,
 ) -> SessionGeo:
     """Resolve the session timezone, egress IP AND language in ONE round-trip.
 
@@ -1075,6 +1128,8 @@ def prepare_session_geo(
     tz = (timezone or "").strip()
     proxy_set = _proxy_is_set(proxy)
     explicit_tz = bool(tz and tz.lower() != "auto")
+    if explicit_tz:
+        tz = validate_windows_timezone(tz)
     should_probe = probe_egress or not explicit_tz
 
     # ⛔ ONE DISCOVERY, WITH A PROXY OR WITHOUT ONE, reused by the zone, the
@@ -1091,19 +1146,46 @@ def prepare_session_geo(
     # ⛔ THE UDP EXIT IS MEASURED BESIDE THE TCP EXIT, through the same proxy, on a thread: the two are independent
     # until they are compared, so a launch pays the longer of the two and not their sum. SOCKS5 only; None otherwise.
     pending = _udp_exit.start_measurement(proxy, stun_servers) if (proxy_set and should_probe) else None
-    if should_probe:
-        try:
-            if verify is True:
-                egress_ip = discover_egress_ip(proxy if proxy_set else None)
+    try:
+        if should_probe:
+            try:
+                if verify is True:
+                    egress_ip = discover_egress_ip(proxy if proxy_set else None)
+                else:
+                    egress_ip = discover_egress_ip(proxy if proxy_set else None, verify=verify)
+            except GeoTimezoneError as exc:
+                if exc.kind == "ipv6_only_no_proxy":
+                    raise  # no route for the browser: not a geo gap an explicit zone covers
+                egress_err = exc
+            except Exception as exc:  # noqa: BLE001
+                egress_err = exc
+        if pending is None:
+            udp_exit = None
+        elif egress_ip is None:
+            if not explicit_tz:
+                # "auto" timezone cannot succeed without egress_ip: abort UDP probe immediately.
+                pending.cancel(join_timeout=0.5)
+                udp_exit = None
             else:
-                egress_ip = discover_egress_ip(proxy if proxy_set else None, verify=verify)
-        except GeoTimezoneError as exc:
-            if exc.kind == "ipv6_only_no_proxy":
-                raise  # no route for the browser: not a geo gap an explicit zone covers
-            egress_err = exc
-        except Exception as exc:  # noqa: BLE001
-            egress_err = exc
-    udp_exit = pending.result(egress_ip) if pending is not None else None
+                # Explicit timezone continues: allow a fast refusal reply ("no"), then abort promptly
+                # rather than blocking 11.1s on a dead/blackholed proxy.
+                verdict = pending.verdict_for(None)
+                if verdict.wait(0.25) is None:
+                    pending.cancel(join_timeout=0.5)
+                    verdict.finish(_udp_exit.UNMEASURED)
+                udp_exit = verdict.value or _udp_exit.UNMEASURED
+        else:
+            udp_exit = pending.result(egress_ip)
+    except BaseException:
+        if pending is not None:
+            pending.cancel(join_timeout=0.5)
+        raise
+
+    proxy_caps = (
+        probe_proxy_capabilities(proxy)
+        if (probe_capabilities and proxy_set and should_probe)
+        else None
+    )
 
     # Timezone resolution - the precedence of the module docstring.
     def _coordinate(ip: "Optional[str]") -> "Optional[DeclaredPosition]":
@@ -1131,15 +1213,17 @@ def prepare_session_geo(
                           where.latitude if where else None,
                           where.longitude if where else None,
                           _decide(locale, egress_ip=egress_ip, proxy=proxy,
-                                  may_discover=False, discovery_failure=egress_err),
+                                  may_discover=False, discovery_failure=egress_err,
+                                  timezone=tz),
                           where.accuracy if where else None,
-                          udp_exit)
+                          udp_exit,
+                          proxy_caps)
     ip: Optional[str] = egress_ip
     try:
         if ip is None:  # the discovery above failed
             raise egress_err or GeoTimezoneError("egress IP discovery failed")
         where = _coordinate(ip)
-        zone = ip_to_timezone(ip, _geoip_database(ip, proxy_set))
+        zone = validate_windows_timezone(ip_to_timezone(ip, _geoip_database(ip, proxy_set)))
     except GeoTimezoneError:
         raise  # "auto" could not be honoured: see the module docstring
     except Exception as exc:  # noqa: BLE001
@@ -1148,9 +1232,10 @@ def prepare_session_geo(
     return SessionGeo(zone, ip,
                       where.latitude if where else None,
                       where.longitude if where else None,
-                      _decide(locale, egress_ip=ip, proxy=proxy, may_discover=False),
+                      _decide(locale, egress_ip=ip, proxy=proxy, may_discover=False, timezone=zone),
                       where.accuracy if where else None,
-                      udp_exit)
+                      udp_exit,
+                      proxy_caps)
 
 
 def resolve_session_timezone(timezone: Optional[str] = "auto", proxy: Any = None) -> str:

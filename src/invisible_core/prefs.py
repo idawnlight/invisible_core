@@ -25,18 +25,26 @@ import sys
 # win32's build data and raised ModuleNotFoundError.
 import zoneinfo
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Dict, Mapping, NamedTuple, Optional
 
 from .constants import (
     APPVERSION_OVERRIDE, OSCPU_OVERRIDE, PLATFORM_OVERRIDE, USER_AGENT,
     declared_maximized_ui,
 )
 from ._fpforge import Profile
+from ._fpforge._sampler import derive_audio_output_latency_frames
 from ._fpforge.profile import branding_archive, voices_for
 from ._locale import SessionLocale
 from ._retail import table as _retail_table
-from ._webgl_personas import choose_gfx_device, gfx_device_for, persona_for, render_noise_seed
+from ._webgl_personas import (
+    choose_gfx_device,
+    gfx_device_for,
+    gpu_media_capabilities,
+    persona_for,
+    render_noise_seed,
+)
 from ._proxy import configure_proxy
+from ._windows_tz import validate_windows_timezone
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -784,6 +792,11 @@ _BASELINE: Dict[str, Any] = {
     "network.dns.disablePrefetch":                        True,
     "network.dns.disablePrefetchFromHTTPS":               True,
 
+    # Parse cookies without '=' as unnamed (name="", value="foo") per RFC 6265
+    # and Playwright's cookie contract instead of Firefox 162's Safari-aligned
+    # valueless form (name="foo", value="").
+    "network.cookie.valueless_cookie":                    False,
+
     # === Fission: every site in a content process of its own ===
     # A page is held by one content process per fragment root: the top, and every
     # frame whose parent is in another process. The Juggler routes every command
@@ -1037,6 +1050,22 @@ _BASELINE: Dict[str, Any] = {
     # audio is NOT a linking signal (every real FF has the same value) - removing the noise
     # matches real Firefox and clears the tampering flag.
     "zoom.stealth.audio.fp_noise":                        False,
+    # Draw-time per-seed WebGL vertex-shader clip-space perturbation so every
+    # WebGL readback path (readPixels, PBO, toDataURL, toBlob, captureStream,
+    # drawImage) stays byte-identical while carrying full 31-bit per-seed diversity.
+    "zoom.stealth.webgl.draw_noise":                      True,
+    # Lock SoftwareVsyncSource ticks onto a continuous epoch + k * rate grid.
+    "zoom.stealth.vsync.grid_lock":                       True,
+    # Suppress host HAL motion/orientation/proximity/light sensor leaks.
+    "zoom.stealth.sensors.suppress_host":                 True,
+    # Fall back cleanly when cubeb cannot open a host audio sink (headless Linux).
+    "zoom.stealth.audio.headless_sink_fallback":          True,
+    # Windows PlayReady EME key systems declared on every host.
+    "zoom.stealth.eme.declared_key_systems": (
+        "com.microsoft.playready.recommendation,"
+        "com.microsoft.playready.recommendation.3000,"
+        "com.microsoft.playready.recommendation.3000.clearlead"
+    ),
 
     # Navigator identity (locked to Windows Firefox 150).
     **_NAVIGATOR_OVERRIDES,
@@ -1436,7 +1465,54 @@ def _apply_hardware(prefs: Dict[str, Any], profile: Profile) -> None:
 def _apply_audio(prefs: Dict[str, Any], profile: Profile) -> None:
     prefs["zoom.stealth.audio.sample_rate"]       = profile.audio.sample_rate
     prefs["zoom.stealth.audio.output_latency_ms"] = profile.audio.output_latency_ms
+    frames = getattr(profile.audio, "output_latency_frames", 0) or 0
+    if frames <= 0:
+        frames = derive_audio_output_latency_frames(
+            profile.seed, profile.audio.sample_rate, profile.audio.output_latency_ms
+        )
+    prefs["zoom.stealth.audio.output_latency_frames"] = int(frames)
     prefs["zoom.stealth.audio.max_channel_count"] = profile.audio.max_channel_count
+
+
+def decoding_info_for_profile(profile: Profile) -> str:
+    """Build ``zoom.stealth.media.decoding_info`` dynamically from the persona's GPU."""
+    caps = gpu_media_capabilities(
+        getattr(profile.gpu, "renderer", ""),
+        getattr(profile.gpu, "device", ""),
+    )
+    h264 = "111" if caps["hw_h264_decode"] else "110"
+    hevc = "111" if caps["hw_hevc_decode"] else "110"
+    av1 = "111" if caps["hw_av1_decode"] else "110"
+    vp9 = "111" if caps["hw_vp9_decode"] else "110"
+    return chr(10).join([
+        f"video/mp4|avc1|{h264}",
+        f"video/mp4|avc3|{h264}",
+        f"video/mp4|hev1|{hevc}",
+        f"video/mp4|hvc1|{hevc}",
+        f"video/mp4|av01|{av1}",
+        f"video/mp4|vp09|{vp9}",
+        f"video/webm|av01|{av1}",
+        f"video/webm|vp09|{vp9}",
+        "video/webm|vp8|110",
+        "video/webm|vp9|110",
+    ])
+
+
+def decode_support_for_profile(profile: Profile) -> str:
+    """Build ``zoom.stealth.media.decode_support`` dynamically from the persona's GPU and codec config."""
+    caps = gpu_media_capabilities(
+        getattr(profile.gpu, "renderer", ""),
+        getattr(profile.gpu, "device", ""),
+    )
+    av1_flag = ("swhw" if caps["hw_av1_decode"] else "sw") if profile.codec.av1_enabled else "no"
+    return chr(10).join([
+        "video/avc|" + ("swhw" if caps["hw_h264_decode"] else "sw"),
+        "video/hevc|" + ("swhw" if caps["hw_hevc_decode"] else "sw"),
+        "video/vp8|swhw",
+        "video/vp9|" + ("swhw" if caps["hw_vp9_decode"] else "sw"),
+        "audio/mp4a-latm|sw",
+        "video/av1|" + av1_flag,
+    ])
 
 
 def _apply_codecs(prefs: Dict[str, Any], profile: Profile) -> None:
@@ -1488,10 +1564,7 @@ def _apply_codecs(prefs: Dict[str, Any], profile: Profile) -> None:
     # GTX 980" is every GeForce 900 and later), so the page cannot tell. The
     # Direct3D 10 class personas, whose renderer said they had no VP8/VP9/AV1
     # decoder, left the pool on 2026-11-01 and the branch for them with it.
-    prefs["zoom.stealth.media.decode_support"] = chr(10).join([
-        _WIN_DECODE_SUPPORT,
-        "video/av1|" + ("swhw" if profile.codec.av1_enabled else "no"),
-    ])
+    prefs["zoom.stealth.media.decode_support"] = decode_support_for_profile(profile)
     prefs["zoom.stealth.media.encode_support"] = _WIN_ENCODE_SUPPORT
     # WebRTC drops the hardware bit of VP8 AFTER the declared answer, on GTK
     # only: AdjustWebrtcDecodeSupportVP8 in MediaDataCodec.cpp, behind this pref,
@@ -1504,7 +1577,7 @@ def _apply_codecs(prefs: Dict[str, Any], profile: Profile) -> None:
     prefs["zoom.stealth.webgpu.adapter"] = "d3d12"
     prefs["zoom.stealth.webgpu.features"] = _WIN_WEBGPU_FEATURES
     prefs["zoom.stealth.webgpu.limits"] = _WIN_WEBGPU_LIMITS
-    prefs["zoom.stealth.media.decoding_info"] = _WIN_DECODING_INFO
+    prefs["zoom.stealth.media.decoding_info"] = decoding_info_for_profile(profile)
 
 
 def _apply_rasterisation(prefs: Dict[str, Any], profile: Profile) -> None:
@@ -1798,6 +1871,7 @@ def _apply_desktop(prefs: Dict[str, Any], profile: Profile) -> None:
     prefs["layout.word_select.eat_space_to_next_word"] = bool(d.word_select_eats_space)  # A13
     prefs["gfx.color_management.force_srgb"] = bool(d.srgb_output)          # A8
     prefs["security.osclientcerts.autoload"] = bool(d.os_client_certs)      # A11
+    prefs["zoom.stealth.os.windows_version"] = profile.windows_version
 
 
 def _apply_locale(prefs: Dict[str, Any], locale: SessionLocale) -> None:
@@ -1873,28 +1947,7 @@ def _apply_timezone(prefs: Dict[str, Any], timezone: Optional[str]) -> None:
     system. `prepare_session_geo` is where "auto" becomes a zone; this
     function only writes one.
     """
-    zone = (timezone or "").strip()
-    if not zone or zone.lower() == "auto":
-        raise ValueError(
-            "the session's timezone is missing (%r): every session declares "
-            "one, and an undeclared zone is the host's. Pass the zone that "
-            "prepare_session_geo(timezone, proxy, locale).timezone decided "
-            "from the exit, or an IANA name such as America/New_York"
-            % (timezone,))
-    # ⛔ AND A ZONE THE ENGINE CANNOT OPEN IS REFUSED TOO, because there it
-    # becomes the host's. SpiderMonkey resolves a realm override that ICU does
-    # not know to the MACHINE's zone, in silence (js/src/vm/DateTime.cpp,
-    # DateTimeInfo::timeZone), and ICU's lookup is exact: "america/phoenix"
-    # names no zone. An explicit zone reached this line unchecked until the
-    # firefox-50 pin (prepare_session_geo returns it as given); one from
-    # the exit was already checked in _geo.ip_to_timezone. Same spelling test
-    # here, the IANA database's own names, and the caller gets the right one.
-    if zone not in _iana_zones():
-        spelled = {z.lower(): z for z in _iana_zones()}.get(zone.lower())
-        raise ValueError(
-            "the session's timezone %r is not an IANA zone%s: the engine cannot "
-            "open it, and a zone it cannot open is the host's"
-            % (zone, " (did you mean %r?)" % spelled if spelled else ""))
+    zone = validate_windows_timezone(timezone)
     # juggler.timezone.override is the SOLE source of the session's zone: from
     # the firefox-50 engine one reader (intl/locale/StealthSessionPrefs.h)
     # gives it to every realm, worker and worklet whose context declares no
@@ -2001,6 +2054,7 @@ def translate_profile_to_prefs(
     _apply_timezone(prefs, timezone)
     _apply_render_seed(prefs, profile)
     _apply_extension_lists(prefs, persona)
+    prefs[COMPOSER_STAMP_PREF] = CURRENT_COMPOSER_STAMP
     _apply_caller_overlay(prefs, extra_prefs)
 
     return prefs
@@ -2040,6 +2094,26 @@ def translate_profile_to_prefs(
 
 #: Cap on a binary-drawn mouse path when `humanize=True`, in seconds.
 HUMANIZE_MAX_SECONDS = 1.5
+
+#: Internal server-side pref carrying the composer revision stamp. Stripped by
+#: ``write_user_js`` before writing ``user.js`` so it never reaches Firefox.
+COMPOSER_STAMP_PREF = "invisible.server.composer_stamp"
+
+#: Integer composer stamp (no dotted version syntax so page-01 version scan
+#: remains clean). Increment whenever composed pref contracts change incompatibly.
+CURRENT_COMPOSER_STAMP = 1
+
+
+def validate_composed_prefs_stamp(prefs: Mapping[str, Any]) -> None:
+    """Verify that ``prefs`` carries :data:`CURRENT_COMPOSER_STAMP`."""
+    if not isinstance(prefs, Mapping):
+        raise ValueError(f"composed prefs must be a mapping, got {type(prefs).__name__}")
+    got = prefs.get(COMPOSER_STAMP_PREF)
+    if type(got) is not int or got != CURRENT_COMPOSER_STAMP:
+        raise ValueError(
+            f"composed prefs stamp mismatch on {COMPOSER_STAMP_PREF!r}: "
+            f"expected {CURRENT_COMPOSER_STAMP!r}, got {got!r}"
+        )
 
 
 class ComposedPrefs(NamedTuple):
@@ -2319,6 +2393,7 @@ def compose_session_prefs(
     # assignment, not `setdefault`, and after the caller's overlay: this is a fact about the session, so `extra_prefs`
     # cannot change it.
     prefs[DISPLAY_CORE_OWNED_PREF] = bool(virtual_display)
+    prefs[COMPOSER_STAMP_PREF] = CURRENT_COMPOSER_STAMP
     if survive_hard_kill:
         # A persistent profile can be hard-killed - a manager Stop, or a kill
         # mid-startup on a rapid relaunch. Keep Firefox from counting that as a

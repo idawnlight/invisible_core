@@ -114,7 +114,7 @@ def test_pin_argument_forces_specific_fields():
     """Pin forces a specific field while the rest stays seed-derived."""
     plain = get_default_stealth_prefs(seed=42, timezone="America/New_York", locale="en-US")
     pinned = get_default_stealth_prefs(
-        seed=42, pin={"hardware.concurrency": 999}, timezone="America/New_York", locale="en-US"
+        seed=42, pin={"hardware.concurrency": 64}, timezone="America/New_York", locale="en-US"
     )
     # something in the dict must differ vs the plain seed=42 build
     assert plain != pinned

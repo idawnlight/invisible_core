@@ -11,7 +11,12 @@ from .profile import (
     Profile,
     ScreenProfile,
     WebGLProfile,
+    WINDOWS_VERSIONS,
     generate_profile,
+    usable_viewport_for_panel,
+    validate_viewport_dict,
+    validate_viewport_for_screen,
+    validate_windows_version,
 )
 
 __all__ = [
@@ -23,4 +28,9 @@ __all__ = [
     "AudioProfile",
     "CodecProfile",
     "WebGLProfile",
+    "WINDOWS_VERSIONS",
+    "usable_viewport_for_panel",
+    "validate_viewport_dict",
+    "validate_viewport_for_screen",
+    "validate_windows_version",
 ]

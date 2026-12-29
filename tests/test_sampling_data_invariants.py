@@ -70,8 +70,8 @@ _SWEEP = 1500
 #: 2ee88103... (2026-07-27, slot 5).
 _PERSONA_MAP_DIGEST = "6de1a3b0b38a3eda03ef8cb5abbff056e82cd0248159624f189380c7bc9683f1"
 
-#: Same shape over `render_noise_seed`, which indexes CLEAN_RENDER_SEEDS mod len.
-_RENDER_SEED_DIGEST = "04b3fabf65a60a434ae7a1ddd03cfd876b47681c917b2888891dbfdf01346d2c"
+#: Same shape over `render_noise_seed`, which derives a positive 31-bit int from seedmix.sub_seed.
+_RENDER_SEED_DIGEST = "90d90b6b58829846bcbcb6107210a96a5be22fd40357da8b0af5f2e712d3200d"
 
 #: Readable anchors, so a failure names something a human recognises. 42 is the
 #: quickstart's seed and until 18.3.0 it drew the software rasterizer.

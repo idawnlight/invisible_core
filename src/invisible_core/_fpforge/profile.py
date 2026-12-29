@@ -2,12 +2,23 @@
 from __future__ import annotations
 
 import zipfile
+import math
+import re
 from dataclasses import dataclass, field, fields as _dc_fields, replace as _dc_replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from .. import _retail
-from ._sampler import _load as _load_data, sample as _sample_raw
+from ._sampler import (
+    WINDOWS_VERSIONS,
+    _load as _load_data,
+    derive_audio_output_latency_frames,
+    derive_windows_version,
+    sample as _sample_raw,
+    usable_viewport_for_panel,
+    validate_viewport_dict,
+    validate_viewport_for_screen,
+)
 
 # Top level, not deferred: `_webgl_personas` imports nothing from this package at
 # module scope, so there is no cycle to work around - verified by importing the
@@ -251,6 +262,14 @@ class HardwareProfile:
     #: western serif answer wins and every MathML glyph renders in Times New
     #: Roman, on EVERY host, which is why no cross-OS gate could see it.
     generics: str
+    #: Optional declared disk capacity in MiB (when pinned via ``hardware.disk_mb``
+    #: or ``hardware.disk_gb``); used to enforce ``storage_quota_mb <= disk_mb``.
+    disk_mb: Optional[int]
+
+    @property
+    def disk_gb(self) -> Optional[int]:
+        """Optional declared disk capacity in GiB, derived from ``disk_mb``."""
+        return None if self.disk_mb is None else self.disk_mb // 1024
 
 
 @dataclass(frozen=True)
@@ -258,6 +277,8 @@ class AudioProfile:
     sample_rate: int
     output_latency_ms: int
     max_channel_count: int
+    #: WASAPI-exact output latency in audio frames (coherent with sample_rate).
+    output_latency_frames: int
 
 
 @dataclass(frozen=True)
@@ -444,6 +465,10 @@ class DesktopProfile:
     #: records, one per line, the dark part empty where the scheme does not
     #: move it. See `_fpforge.palette` for how each was measured.
     palette: str = PALETTE
+    #: Explicit Windows NT version override (``10.0.<build>.<ubr>``). Empty
+    #: means seed-derived via :func:`derive_windows_version` (see
+    #: :attr:`Profile.windows_version`).
+    windows_version: str = ""
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -475,8 +500,9 @@ _PIN_GROUPS = {
     "hardware": {"concurrency", "storage_quota_mb", "max_touch_points",
                  "voices", "fake_media_devices", "media_enumeration_ms",
                  "storage_enabled", "generics",
-                 "accessibility_overrides"},
-    "audio": {"sample_rate", "output_latency_ms", "max_channel_count"},
+                 "accessibility_overrides", "disk_mb", "disk_gb"},
+    "audio": {"sample_rate", "output_latency_ms", "output_latency_frames",
+              "max_channel_count"},
     "codec": {
         "av1_enabled", "webm_encoder_enabled",
         "mediasource_webm", "mediasource_mp4",
@@ -565,6 +591,11 @@ class Profile:
         underlying Bayesian sampler. Stable across releases for a given seed."""
         return dict(self._raw)
 
+    @property
+    def windows_version(self) -> str:
+        """The declared Windows NT version string (``10.0.<build>.<ubr>``)."""
+        return self.desktop.windows_version or derive_windows_version(self.seed)
+
 
 # Mapping from flat pin key -> raw sampler dict key, so `to_prefs_dict()`
 # and `invisible_playwright.prefs.translate_profile_to_prefs` observe the pinned value.
@@ -577,8 +608,11 @@ _PIN_TO_RAW = {
     "screen.dpr": "dpr",
     "hardware.concurrency": "hw_concurrency",
     "hardware.storage_quota_mb": "storage_quota_mb",
+    "hardware.disk_mb": "disk_mb",
+    "hardware.disk_gb": "disk_gb",
     "audio.sample_rate": "audio_sample_rate",
     "audio.output_latency_ms": "audio_output_latency_ms",
+    "audio.output_latency_frames": "audio_output_latency_frames",
     "audio.max_channel_count": "audio_max_channel_count",
     "codec.av1_enabled": "av1_enabled",
     "codec.webm_encoder_enabled": "webm_encoder_enabled",
@@ -916,9 +950,156 @@ def _apply_pins_to_raw(raw: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, An
     return out
 
 
+_WINDOWS_VERSION_RE = re.compile(r"^10\.0\.(\d+)\.(\d+)$")
+
+
+def validate_windows_version(value: Any) -> str:
+    """Validate a Windows NT version string (``10.0.<build>.<ubr>`` with ``build >= 19041``)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"desktop.windows_version must be a string '10.0.<build>.<ubr>', got {value!r}"
+        )
+    m = _WINDOWS_VERSION_RE.match(value)
+    if not m:
+        raise ValueError(
+            f"desktop.windows_version {value!r} does not match '10.0.<build>.<ubr>'"
+        )
+    build = int(m.group(1))
+    ubr = int(m.group(2))
+    if build < 19041 or build > 0xFFFFFFFF or ubr > 0xFFFFFFFF:
+        raise ValueError(
+            f"desktop.windows_version {value!r} has out-of-range build ({build}, must be >= 19041) or UBR ({ubr})"
+        )
+    return value
+
+
+def _req_int(key: str, value: Any, *, lo: Optional[int] = None, hi: Optional[int] = None,
+             allowed: Optional[tuple] = None) -> int:
+    if type(value) is not int:
+        raise ValueError(f"pin {key!r} must be an int (not {type(value).__name__}): {value!r}")
+    if allowed is not None and value not in allowed:
+        raise ValueError(f"pin {key!r} must be one of {allowed}, got {value!r}")
+    if lo is not None and value < lo:
+        raise ValueError(f"pin {key!r} must be >= {lo}, got {value!r}")
+    if hi is not None and value > hi:
+        raise ValueError(f"pin {key!r} must be <= {hi}, got {value!r}")
+    return value
+
+
+def _req_bool(key: str, value: Any) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"pin {key!r} must be a bool (not {type(value).__name__}): {value!r}")
+    return value
+
+
+def _req_positive_number(key: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"pin {key!r} must be a positive finite number, not bool {value!r}")
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"pin {key!r} must be a positive finite number, got {value!r}") from exc
+    else:
+        raise ValueError(f"pin {key!r} must be a positive finite number, got {value!r}")
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"pin {key!r} must be a positive finite number (> 0), got {value!r}")
+    return num
+
+
+def _validate_pin_values(pin: Dict[str, Any], raw: Dict[str, Any]) -> None:
+    """Reject unhonorable or impossible ``pin=`` values before constructing ``Profile``."""
+    if "hardware.concurrency" in pin:
+        _req_int("hardware.concurrency", pin["hardware.concurrency"], lo=1, hi=256)
+    if "hardware.storage_quota_mb" in pin:
+        _req_int("hardware.storage_quota_mb", pin["hardware.storage_quota_mb"], lo=10)
+    if "hardware.max_touch_points" in pin:
+        _req_int("hardware.max_touch_points", pin["hardware.max_touch_points"], lo=0)
+    if "hardware.media_enumeration_ms" in pin:
+        _req_int("hardware.media_enumeration_ms", pin["hardware.media_enumeration_ms"], lo=0)
+    if "hardware.accessibility_overrides" in pin:
+        _req_bool("hardware.accessibility_overrides", pin["hardware.accessibility_overrides"])
+
+    disk_mb: Optional[int] = None
+    if "hardware.disk_mb" in pin:
+        disk_mb = _req_int("hardware.disk_mb", pin["hardware.disk_mb"], lo=1024)
+    if "hardware.disk_gb" in pin:
+        gb = _req_int("hardware.disk_gb", pin["hardware.disk_gb"], lo=1)
+        gb_mb = gb * 1024
+        if disk_mb is not None and disk_mb != gb_mb:
+            raise ValueError(
+                f"conflicting pins hardware.disk_mb={disk_mb} and hardware.disk_gb={gb} ({gb_mb} MB)"
+            )
+        disk_mb = gb_mb
+    if disk_mb is not None:
+        raw["disk_mb"] = disk_mb
+        if "hardware.storage_quota_mb" in pin:
+            if int(raw["storage_quota_mb"]) > disk_mb:
+                raise ValueError(
+                    f"pin hardware.storage_quota_mb ({raw['storage_quota_mb']}) exceeds "
+                    f"hardware.disk_mb ({disk_mb})"
+                )
+        else:
+            # Keep unpinned quota coherent with a smaller pinned disk (real Firefox caps at 50% of disk).
+            raw["storage_quota_mb"] = max(10, min(int(raw["storage_quota_mb"]), disk_mb // 2))
+
+    if "font.cleartype_gamma" in pin:
+        _req_int("font.cleartype_gamma", pin["font.cleartype_gamma"])
+    if "font.cleartype_contrast" in pin:
+        _req_int("font.cleartype_contrast", pin["font.cleartype_contrast"])
+    if "font.cleartype_level" in pin:
+        _req_int("font.cleartype_level", pin["font.cleartype_level"], lo=0, hi=100)
+    if "font.cleartype_pixel_structure" in pin:
+        _req_int("font.cleartype_pixel_structure", pin["font.cleartype_pixel_structure"], allowed=(0, 1, 2))
+    if "font.cleartype_rendering_mode" in pin:
+        _req_int("font.cleartype_rendering_mode", pin["font.cleartype_rendering_mode"], lo=0, hi=5)
+    if "font.freetype_gamma" in pin:
+        _req_int("font.freetype_gamma", pin["font.freetype_gamma"], lo=0, hi=400)
+    if "font.freetype_contrast" in pin:
+        _req_int("font.freetype_contrast", pin["font.freetype_contrast"], lo=0, hi=1000)
+    if "font.system_text_quality" in pin:
+        _req_int("font.system_text_quality", pin["font.system_text_quality"], allowed=SYSTEM_TEXT_QUALITIES)
+    if "font.ui_size" in pin:
+        _req_positive_number("font.ui_size", pin["font.ui_size"])
+    if "font.monospace_size" in pin:
+        _req_int("font.monospace_size", pin["font.monospace_size"], lo=1)
+
+    if "desktop.text_scale" in pin:
+        _req_int("desktop.text_scale", pin["desktop.text_scale"], lo=100, hi=225)
+    if "desktop.windows_version" in pin:
+        validate_windows_version(pin["desktop.windows_version"])
+
+    if "screen.width" in pin:
+        _req_int("screen.width", pin["screen.width"], lo=320)
+    if "screen.height" in pin:
+        _req_int("screen.height", pin["screen.height"], lo=240)
+    if "screen.dpr" in pin:
+        _req_positive_number("screen.dpr", pin["screen.dpr"])
+    if "screen.refresh_hz" in pin:
+        _req_int("screen.refresh_hz", pin["screen.refresh_hz"], lo=1)
+    if "screen.color_depth" in pin:
+        _req_int("screen.color_depth", pin["screen.color_depth"], allowed=(24, 30, 32))
+    if "screen.taskbar_px" in pin:
+        css_h = int(int(raw["screen_h"]) / float(raw["dpr"]) + 0.5)
+        _req_int("screen.taskbar_px", pin["screen.taskbar_px"], lo=0, hi=css_h - 1)
+
+    if "audio.sample_rate" in pin:
+        _req_int("audio.sample_rate", pin["audio.sample_rate"], lo=8000)
+    if "audio.output_latency_ms" in pin:
+        _req_int("audio.output_latency_ms", pin["audio.output_latency_ms"], lo=1)
+    if "audio.output_latency_frames" in pin:
+        _req_int("audio.output_latency_frames", pin["audio.output_latency_frames"], lo=1)
+    if "audio.max_channel_count" in pin:
+        _req_int("audio.max_channel_count", pin["audio.max_channel_count"], lo=1)
+
+
 def generate_profile(
     seed: int,
     pin: Optional[Dict[str, Any]] = None,
+    *,
+    viewport: Optional[Mapping[str, Any]] = None,
 ) -> Profile:
     """Return a deterministic Profile for the given integer seed.
 
@@ -955,6 +1136,8 @@ def generate_profile(
     if pin:
         for key in pin:
             _validate_pin_key(key)
+    if viewport is not None:
+        validate_viewport_dict(viewport)
 
     # ONE decision, taken here and nowhere else: which validated GPU persona this
     # session presents. It settles both halves of the GPU identity - the class the
@@ -990,7 +1173,13 @@ def generate_profile(
     persona = _choose_persona(int(seed), pin=pin)
     eff_class = (persona["gpu_class"] if persona
                  else (pin or {}).get("gpu.class_tier"))
-    raw = _sample_raw(int(seed), fixed_gpu_class=eff_class)
+    screen_pinned = bool(pin and any(
+        k in pin for k in ("screen.width", "screen.height", "screen.dpr")
+    ))
+    if viewport is not None and not screen_pinned:
+        raw = _sample_raw(int(seed), fixed_gpu_class=eff_class, viewport=viewport)
+    else:
+        raw = _sample_raw(int(seed), fixed_gpu_class=eff_class)
     # The GPU NAME the profile reports is the persona's, because the persona is
     # what the browser actually presents.
     #
@@ -1053,6 +1242,7 @@ def generate_profile(
     raw.setdefault("branding", BRANDING)
     if pin:
         raw = _apply_pins_to_raw(raw, pin)
+        _validate_pin_values(pin, raw)
         # The sampler derives screen_avail_h from the DEFAULT taskbar, and the
         # pins land afterwards, so pinning the taskbar alone used to leave
         # availHeight describing a different window from the one everything
@@ -1071,16 +1261,23 @@ def generate_profile(
         # "screen.avail_height": 888}` changes ZERO emitted preferences.
         if "screen.taskbar_px" in pin:
             raw["screen_avail_h"] = int(raw["screen_h"]) - int(raw["taskbar_px"])
-    # After the pins, from the gamma and contrast that are actually declared:
-    # a pinned gamma takes its own ladder with it ([B361]).
+        if ("audio.output_latency_frames" not in pin
+                and ("audio.sample_rate" in pin or "audio.output_latency_ms" in pin)):
+            raw["audio_output_latency_frames"] = derive_audio_output_latency_frames(
+                int(seed), int(raw["audio_sample_rate"]), int(raw["audio_output_latency_ms"])
+            )
+    # Always validate (cleartype_gamma, cleartype_contrast) against COVERAGE_LADDERS,
+    # even when font.alpha_ladder is pinned alongside them.
+    measured_ladder = coverage_ladder(raw["font_cleartype_gamma"],
+                                      raw["font_cleartype_contrast"])
     if "font_alpha_ladder" not in raw:
-        raw["font_alpha_ladder"] = coverage_ladder(raw["font_cleartype_gamma"],
-                                                   raw["font_cleartype_contrast"])
-    if int(raw["font_system_text_quality"]) not in SYSTEM_TEXT_QUALITIES:
+        raw["font_alpha_ladder"] = measured_ladder
+    if (type(raw["font_system_text_quality"]) is not int
+            or raw["font_system_text_quality"] not in SYSTEM_TEXT_QUALITIES):
         raise ValueError("font.system_text_quality must be one of %s, not %r"
                          % (SYSTEM_TEXT_QUALITIES, raw["font_system_text_quality"]))
 
-    return Profile(
+    profile = Profile(
         seed=int(raw["stealth_seed"]),
         gpu=GPUProfile(
             vendor=raw["webgl_vendor"],
@@ -1109,11 +1306,20 @@ def generate_profile(
             storage_enabled=bool(raw["storage_enabled"]),
             generics=str(raw["generics"]),
             accessibility_overrides=bool(raw["accessibility_overrides"]),
+            disk_mb=raw.get("disk_mb"),
         ),
         audio=AudioProfile(
             sample_rate=int(raw["audio_sample_rate"]),
             output_latency_ms=int(raw["audio_output_latency_ms"]),
             max_channel_count=int(raw["audio_max_channel_count"]),
+            output_latency_frames=int(raw.get(
+                "audio_output_latency_frames",
+                derive_audio_output_latency_frames(
+                    int(raw["stealth_seed"]),
+                    int(raw["audio_sample_rate"]),
+                    int(raw["audio_output_latency_ms"]),
+                ),
+            )),
         ),
         codec=CodecProfile(
             av1_enabled=bool(raw["av1_enabled"]),
@@ -1148,6 +1354,13 @@ def generate_profile(
         browsing_history=list(raw.get("browsing_history") or []),
         _raw=raw,
     )
+    if viewport is not None:
+        validate_viewport_for_screen(
+            viewport,
+            profile.screen.viewport,
+            (profile.screen.css_width, profile.screen.css_height),
+        )
+    return profile
 
 
 # ──────────────────────────────────────────────────────────────────────

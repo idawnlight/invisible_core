@@ -61,11 +61,13 @@ Calibration data + sweep tooling live in the local workbench (not shipped).
 """
 from __future__ import annotations
 
+import re
 import sys
 from typing import Dict, List, Optional
 
 from . import _retail
 from ._floats import exact_sum
+from .seedmix import sub_seed
 
 # Vendor-independent ext lists (native order, Arc host capture). Identical for every persona
 # because the set+order is fixed by Firefox+ANGLE on D3D11 FL11_0, not by the GPU vendor.
@@ -104,6 +106,87 @@ _ENABLED = True
 _POOL_PATH = __import__("pathlib").Path(__file__).parent / "_fpforge" / "data" / "webgl_gpu_pool.json"
 
 
+#: Explicit AV1 hardware-decode capability per real Windows GPU device label
+#: in ``_fpforge/data/win_gfx_devices.json``.
+#: Pre-AV1 silicon (GTX 9xx/10xx/16xx, RTX 20xx, Intel UHD 6xx / Gen11 Ice Lake,
+#: AMD Polaris / Renoir Vega) answers False; AV1-capable silicon (RTX 30xx/40xx/50xx,
+#: RX 6xxx/7xxx/9xxx, Intel Iris Xe / Gen12+ / UHD 7xx / Arc) answers True.
+_DEVICE_HW_AV1_DECODE: Dict[str, bool] = {
+    # NVIDIA Maxwell / Turing (no AV1 HW decode)
+    "gtx980_58278": False,
+    "gtx1650_62101": False,
+    # NVIDIA Ampere / Ada / Blackwell (AV1 HW decode)
+    "rtx3060_62101": True,
+    "rtx4060_62101": True,
+    "rtx5060_62101": True,
+    "rtx5060ti_62101": True,
+    "rtx5070_62101": True,
+    "rtx5080l_61742": True,
+    # Intel Gen9/9.5 UHD 6xx & Gen11 Ice Lake (no AV1 HW decode)
+    "uhd620_2145": False,
+    "uhd630_2145": False,
+    "icl_2145": False,
+    # Intel Gen12+ Iris Xe / UHD 770 / Arrow Lake (AV1 HW decode)
+    "irisxe_7085": True,
+    "adliris_7085": True,
+    "arl_6629": True,
+    "uhd770_7092": True,
+    "rpl770_7092": True,
+    # AMD Polaris / Renoir Vega (no AV1 HW decode)
+    "rx580_21925": False,
+    "renoir_21925": False,
+    # AMD RDNA2 / RDNA3 (AV1 HW decode)
+    "rx6600_32015": True,
+    "rx7600_32015": True,
+}
+
+_AV1_HW_TRUE_RE = re.compile(
+    r"(?:\bintel_arc\b|\bArc(?:\(TM\))?\b|\bRTX\s*[345]\d{3}\b|"
+    r"\bRX\s*[679]\d{3}\b|Iris(?:\(R\))?\s*Xe|\bUHD\s+Graphics\s+7\d{2}\b)",
+    re.IGNORECASE,
+)
+_AV1_HW_FALSE_RE = re.compile(
+    r"(?:\bamd_r9\b|Radeon\s+R9|\bRX\s*5\d{2}\b|\bGTX\s*(?:10|16)\d{2}\b|"
+    r"\bRTX\s*20\d{2}\b|\bUHD\s+Graphics\s+6\d{2}\b|HD\s+Graphics\s+400\b|"
+    r"\bHD\s+Graphics\s+[2356]\d{2}\b)",
+    re.IGNORECASE,
+)
+
+
+def gpu_media_capabilities(renderer: str, device_label: str = "") -> Dict[str, bool]:
+    """Hardware video-decode capabilities for a GPU persona / device.
+
+    Returns explicit booleans for ``hw_av1_decode``, ``hw_vp9_decode``,
+    ``hw_h264_decode``, and ``hw_hevc_decode``.
+    """
+    dev = (device_label or "").strip()
+    hw_av1: Optional[bool] = None
+    if dev:
+        if dev in _DEVICE_HW_AV1_DECODE:
+            hw_av1 = _DEVICE_HW_AV1_DECODE[dev]
+        elif _AV1_HW_TRUE_RE.search(dev):
+            hw_av1 = True
+        elif _AV1_HW_FALSE_RE.search(dev):
+            hw_av1 = False
+    if hw_av1 is None:
+        rend = (renderer or "").strip()
+        if _AV1_HW_TRUE_RE.search(rend):
+            hw_av1 = True
+        elif _AV1_HW_FALSE_RE.search(rend):
+            hw_av1 = False
+        else:
+            # Modern SanitizeRenderer buckets without an explicit pre-AV1 device
+            # (NVIDIA GeForce GTX 980 bucket = RTX 30xx/40xx/50xx majority;
+            # Intel HD Graphics bucket = Iris Xe Gen12 majority).
+            hw_av1 = True
+    return {
+        "hw_av1_decode": bool(hw_av1),
+        "hw_vp9_decode": True,
+        "hw_h264_decode": True,
+        "hw_hevc_decode": True,
+    }
+
+
 def _with_retail_extensions(prefs: Dict, lists: Dict) -> Dict:
     """The persona's prefs with the two extension lists the retail captures give (R23 of
     captures/pinned.json, `data/retail/webgl_extensions.json`), put where the pool file used
@@ -133,6 +216,8 @@ def _gpu_pool() -> List[Dict]:
         rend_in = prefs["zoom.stealth.webgl.renderer"]
         cls = classify_gpu({"renderer": rend_in,
                             "vendor": prefs.get("zoom.stealth.webgl.vendor", "")})
+        dev = e.get("device")
+        media_caps = gpu_media_capabilities(rend_in, dev or "")
         pool.append({
             "key": e.get("renderer_out", rend_in)[:48],
             "renderer": rend_in,
@@ -142,7 +227,11 @@ def _gpu_pool() -> List[Dict]:
             "weight": float(e["prob"]),
             # set on the slots that replaced the Direct3D 10 class personas: the
             # real GPU the entry stands for (a label of win_gfx_devices.json)
-            "device": e.get("device"),
+            "device": dev,
+            "hw_av1_decode": media_caps["hw_av1_decode"],
+            "hw_vp9_decode": media_caps["hw_vp9_decode"],
+            "hw_h264_decode": media_caps["hw_h264_decode"],
+            "hw_hevc_decode": media_caps["hw_hevc_decode"],
         })
     return pool
 
@@ -426,9 +515,10 @@ CLEAN_RENDER_SEEDS = [5, 5, 6, 9, 11, 16, 19, 20, 28]
 
 
 def render_noise_seed(seed: int) -> int:
-    """Deterministic clean render-noise seed for hw_seed (decoupled from identity).
+    """Deterministic positive 31-bit render-noise seed for ``zoom.stealth.fpp.hw_seed``.
 
-    Maps the identity seed into CLEAN_RENDER_SEEDS so every session gets a calibrated
-    clean canvas/WebGL render hash while keeping per-user diversity. Stable per seed."""
-    return CLEAN_RENDER_SEEDS[(int(seed) * _IDENTITY_MULTIPLIER)
-                             % len(CLEAN_RENDER_SEEDS)]
+    Derives a full positive 31-bit integer in ``[1, 0x7FFFFFFF]`` from ``seed``
+    via the package's tagged FNV-1a mixer (``seedmix.sub_seed``) so draw-time
+    WebGL perturbation gets full per-seed diversity without ever returning 0.
+    """
+    return (sub_seed(int(seed), "webgl.hw_seed") % 0x7FFFFFFF) + 1

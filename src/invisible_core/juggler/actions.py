@@ -31,7 +31,7 @@ from typing import Optional
 
 from .. import _floats
 from . import _pacing
-from .connection import ReplyTimeout
+from .connection import ProtocolError, ReplyTimeout, TargetClosedError
 from .deadline import Deadline
 from .injected import ContextDestroyed, EvaluationError
 from ._stroke import Stroke
@@ -40,7 +40,17 @@ from .keyboard import BUTTON_MASK, Keyboard
 #: The states a pointer action requires, in the order Playwright asks for
 #: them. `stable` is the most expensive (waits two frames) and comes first
 #: because it is also the one that most often isn't true yet.
-ACTION_STATES = ["visible", "stable", "enabled"]
+ACTION_STATES = ["visible", "stable", "enabled", "non-inert"]
+
+
+def _quad_area(q: dict) -> float:
+    """Area of a four-point quad `{p1..p4}`; 0.0 for degenerate boxes like `<br>`."""
+    pts = (q["p1"], q["p2"], q["p3"], q["p4"])
+    area = 0.0
+    for i in range(4):
+        a, b = pts[i], pts[(i + 1) % 4]
+        area += float(a["x"]) * float(b["y"]) - float(b["x"]) * float(a["y"])
+    return abs(area) * 0.5
 
 
 class ElementNotActionable(TimeoutError):
@@ -241,6 +251,59 @@ class Actions:
             return True
         return 0 <= point[0] <= w and 0 <= point[1] <= h
 
+    def _is_clipped_by_scroll_container(self, frame_id: str, element: str,
+                                        rect: Optional[dict] = None) -> bool:
+        fn = getattr(self.inj, "is_clipped_by_scroll_container", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(frame_id, element, rect))
+        except Exception:
+            return False
+
+    def _position_to_border_rect(
+        self, frame_id: str, element: str, position, point,
+        deadline: Optional[Deadline] = None,
+    ) -> Optional[dict]:
+        """Convert a padding-box `position` (`{x, y}`) to a border-box `rect`
+        for `scrollIntoViewIfNeeded` and `is_clipped_by_scroll_container`."""
+        if not (isinstance(position, dict) and "x" in position and "y" in position):
+            return None
+        px, py = float(position["x"]), float(position["y"])
+        if point is not None:
+            timeout = None if deadline is None else deadline.left(floor=0.05)
+            quads_fn = getattr(self.inj, "content_quads", None)
+            quads = None
+            if callable(quads_fn):
+                try:
+                    quads = quads_fn(frame_id, element, timeout=timeout)
+                except Exception:
+                    quads = None
+            if quads:
+                q0 = quads[0]
+                pts = (q0["p1"], q0["p2"], q0["p3"], q0["p4"])
+                bx = min(float(p["x"]) for p in pts)
+                by = min(float(p["y"]) for p in pts)
+                if frame_id != self.lifecycle.main_frame:
+                    try:
+                        p_local = self._in_frame(frame_id, point)
+                        b_local = self._in_frame(frame_id, (bx, by))
+                        return {
+                            "x": p_local[0] - b_local[0],
+                            "y": p_local[1] - b_local[1],
+                            "width": 0,
+                            "height": 0,
+                        }
+                    except Exception:
+                        pass
+                return {
+                    "x": float(point[0]) - bx,
+                    "y": float(point[1]) - by,
+                    "width": 0,
+                    "height": 0,
+                }
+        return {"x": px, "y": py, "width": 0, "height": 0}
+
     def _center_point(self, frame_id: str, element: str, position=None,
                       deadline: Optional[Deadline] = None):
         """Where the event lands: the quad's centre, or the caller's offset.
@@ -273,19 +336,32 @@ class Actions:
         # with a 30 s timeout on a loaded host failed in 10. Inside `_retry`
         # it gets what is left of the action's time; called by a client with
         # no deadline it waits for the answer, which a closed pipe still ends.
+        timeout = None if deadline is None else deadline.left(floor=0.05)
+        has_pos = isinstance(position, dict) and "x" in position and "y" in position
+        if has_pos:
+            origin_fn = getattr(self.inj, "padding_box_origin", None)
+            if callable(origin_fn):
+                origin = origin_fn(frame_id, element, timeout=timeout)
+                if origin is None:
+                    return None
+                return (origin[0] + float(position["x"]),
+                        origin[1] + float(position["y"]))
         r = self.c.send("Page.getContentQuads",
                         {"frameId": frame_id, "objectId": element},
                         session=self.session,
-                        timeout=None if deadline is None
-                        else deadline.left(floor=0.05)) or {}
+                        timeout=timeout) or {}
         quads = r.get("quads") or []
         if not quads:
             return None
-        q = quads[0]
-        points = [q["p1"], q["p2"], q["p3"], q["p4"]]
-        if isinstance(position, dict) and "x" in position and "y" in position:
+        if has_pos:
+            q = quads[0]
+            points = [q["p1"], q["p2"], q["p3"], q["p4"]]
             return (min(p["x"] for p in points) + float(position["x"]),
                     min(p["y"] for p in points) + float(position["y"]))
+        q = next((cand for cand in quads if _quad_area(cand) > 0.0), None)
+        if q is None:
+            return None
+        points = [q["p1"], q["p2"], q["p3"], q["p4"]]
         return (_floats.exact_sum(p["x"] for p in points) / 4.0,
                 _floats.exact_sum(p["y"] for p in points) / 4.0)
 
@@ -295,7 +371,7 @@ class Actions:
                position=None, element_id: Optional[str] = None,
                trial: bool = False, strict: bool = False,
                force: bool = False, needs_point: bool = True,
-               once: bool = False):
+               once: bool = False, scroll: Optional[str] = None):
         """Resolve, check, act, and if something doesn't match, START OVER.
 
         ⛔ `once` IS FOR A CLIENT WHOSE ORIGINAL DOES NOT START OVER. Selenium
@@ -347,6 +423,7 @@ class Actions:
         deadline = Deadline(timeout)
         reason = "haven't tried yet"
         turns = 0
+        hit_failed = False
         while True:
             turns += 1
             element = None
@@ -376,8 +453,9 @@ class Actions:
                 elif states and not force:
                     result = self.inj.element_states(f, element, states)
                     if not result.get("ok"):
-                        reason = "missing %s" % result.get("missing",
-                                                            "a state")
+                        missing = result.get("missing", "a state")
+                        reason = ("element is inert" if missing == "non-inert"
+                                  else "missing %s" % missing)
                         element_ok = False
                     else:
                         element_ok = True
@@ -400,20 +478,32 @@ class Actions:
                     # it lands outside - then the loop recomputes, because the
                     # geometry has just changed underneath.
                     point = self._center_point(f, element, position, deadline)
-                    # ⛔ A FRAME'S ELEMENT IS ASKED OF THE ENGINE EVEN WHEN ITS POINT IS INSIDE THE MAIN VIEWPORT. The point is in
-                    # the main frame's space, where an element that a scrolled frame has pushed out of ITS OWN viewport, or a
-                    # frame that its parent has scrolled out of view, still has coordinates inside the main viewport; the
-                    # click then aimed at a place the frame does not show, and the hit test answered `<html>`. The engine's
-                    # command is "only if needed" and looks at the element's frame and every frame above it (across
-                    # processes), so it is the one to ask; for the main frame the viewport test is the whole question.
-                    if point is not None and (f != self.lifecycle.main_frame or not self._in_viewport(point)):
-                        # The point asked for, when there is one: the engine
-                        # brings that rect of the element into view.
-                        rect = ({"x": float(position["x"]), "y": float(position["y"]),
-                                 "width": 0, "height": 0}
-                                if isinstance(position, dict) and "x" in position
-                                and "y" in position else None)
-                        self.inj.scroll_into_view(f, element, rect)
+                    rect = self._position_to_border_rect(
+                        f, element, position, point, deadline
+                    )
+                    outside_viewport = False
+                    if scroll == "none":
+                        if point is not None and not self._in_viewport(point):
+                            if force:
+                                raise EvaluationError(
+                                    "Element is outside of the viewport"
+                                )
+                            outside_viewport = True
+                    elif point is not None and (
+                        # Scroll into view when the element is in a child frame, outside
+                        # the main viewport, clipped by an overflow ancestor container
+                        # (whose descendants can still have window coordinates inside
+                        # [0..vw, 0..vh]), or obscured on the previous hit-test turn.
+                        f != self.lifecycle.main_frame
+                        or not self._in_viewport(point)
+                        or hit_failed
+                        or self._is_clipped_by_scroll_container(f, element, rect)
+                    ):
+                        hit_failed = False
+                        if rect is None:
+                            self.inj.scroll_into_view(f, element)
+                        else:
+                            self.inj.scroll_into_view(f, element, rect)
                         moved = self._center_point(f, element, position, deadline)
                         if moved is not None and moved != point:
                             reason = ("the element was outside the viewport; "
@@ -421,7 +511,11 @@ class Actions:
                             continue
                         point = moved
                     if point is None:
-                        reason = "the element has no quad (it isn't visible)"
+                        if force:
+                            raise EvaluationError("Element is not visible")
+                        reason = "Element is not visible (no quad)"
+                    elif outside_viewport:
+                        reason = "element is outside of the viewport"
                     elif trial:
                         # ⛔ TRIAL STOPS HERE, AND HERE IS THE ONLY PLACE IT CAN.
                         #
@@ -502,7 +596,8 @@ class Actions:
                 # to report something about what it did afterwards must say so
                 # in its RESULT: a retry loop cannot un-press a button, so it
                 # must never be handed a reason to press one twice.
-                reason = "the event would have landed elsewhere (%s)" % e
+                hit_failed = True
+                reason = "%s intercepts pointer events" % e
             finally:
                 # Only what this loop resolved. Disposing the caller's handle
                 # here would make `handle.click()` destroy the handle, and the
@@ -516,8 +611,9 @@ class Actions:
                     "%r not actionable: %s" % (selector, reason))
             if deadline.passed():
                 raise ElementNotActionable(
-                    "%r not actionable in %.0fs after %d attempts. Last "
-                    "reason: %s" % (selector, timeout, turns, reason))
+                    "Timeout %dms exceeded.\n%r not actionable in %.0fs after %d attempts. Last "
+                    "reason: %s" % (round((timeout or 0) * 1000), selector,
+                                    timeout or 0, turns, reason))
             time.sleep(0.05)
 
     # ── the hit target ──────────────────────────────────────────────────────
@@ -717,7 +813,17 @@ class Actions:
         deadline = Deadline(timeout)
         reason = "not tried yet"
         while True:
-            element = self.inj.query_selector(frame, selector, strict=strict)
+            try:
+                element = self.inj.query_selector(frame, selector, strict=strict)
+            except ContextDestroyed as failure:
+                reason = str(failure)
+                if deadline.passed():
+                    raise ElementNotActionable(
+                        "Timeout %dms exceeded. %r did not become %s in %.0fs. Last reason: %s"
+                        % (round((timeout or 0) * 1000), selector, state,
+                           timeout or 0, reason))
+                time.sleep(0.05)
+                continue
             if state == "detached":
                 if not element:
                     return None
@@ -744,8 +850,9 @@ class Actions:
                 reason = "the selector matches nothing"
             if deadline.passed():
                 raise ElementNotActionable(
-                    "%r did not become %s in %.0fs. Last reason: %s"
-                    % (selector, state, timeout, reason))
+                    "Timeout %dms exceeded. %r did not become %s in %.0fs. Last reason: %s"
+                    % (round((timeout or 0) * 1000), selector, state,
+                       timeout or 0, reason))
             time.sleep(0.05)
 
     # ── the actions ─────────────────────────────────────────────────────────
@@ -762,8 +869,10 @@ class Actions:
                 # The one event a hover emits. Without this the check after
                 # the commit would ask about a press that never went out.
                 lands=("mousemove",))
-        return self._retry(selector, run, timeout=timeout, element_id=element_id,
-                           frame_id=frame_id, position=position, **opts)
+        hover_states = opts.pop("states", ["visible", "stable", "enabled"])
+        return self._retry(selector, run, states=hover_states, timeout=timeout,
+                           element_id=element_id, frame_id=frame_id,
+                           position=position, **opts)
 
     def click(self, selector: str, *, timeout: Optional[float] = 30.0, frame_id: Optional[str] = None, button: int = 0,
               delay_ms: Optional[float] = None,
@@ -1184,21 +1293,29 @@ class Actions:
         if not evs:
             return 0
         joined = self._stroke is not None
-        with self._stroking() as stroke:
-            # A walk inside a stroke that already runs (a gesture made of gestures) is measured from that stroke's start.
-            base = stroke.elapsed_ms() if joined else 0.0
+        try:
+            with self._stroking() as stroke:
+                # A walk inside a stroke that already runs (a gesture made of gestures) is measured from that stroke's start.
+                base = stroke.elapsed_ms() if joined else 0.0
 
-            def move(x, y, t_ms):
-                self._mouse_event("mousemove", (x, y), buttons=buttons, modifiers=modifiers, at_ms=base + t_ms, paced=True)
+                def move(x, y, t_ms):
+                    self._mouse_event("mousemove", (x, y), buttons=buttons, modifiers=modifiers, at_ms=base + t_ms, paced=True)
 
-            def wheel(dx, dy, t_ms):
-                self.wheel(dx, dy, at_ms=base + t_ms, paced=True)
-            return _pacing.drive(evs, move, emit_wheel=wheel, emit_last=emit_last, now=now, sleep=sleep,
-                                 origin=self.position if origin is None else origin, timed=True)
+                def wheel(dx, dy, t_ms):
+                    self.wheel(dx, dy, at_ms=base + t_ms, paced=True)
+                return _pacing.drive(evs, move, emit_wheel=wheel, emit_last=emit_last, now=now, sleep=sleep,
+                                     origin=self.position if origin is None else origin, timed=True)
+        except ProtocolError as exc:
+            self._translate_detached_mouse_error(exc)
+            raise
 
     def drag_and_drop(self, source: str, target: str, *,
                       timeout: Optional[float] = 30.0,
                       frame_id: Optional[str] = None,
+                      source_frame_id: Optional[str] = None,
+                      target_frame_id: Optional[str] = None,
+                      source_position=None,
+                      target_position=None,
                       **opts):
         """`drag_and_drop`, in four beats.
 
@@ -1218,6 +1335,9 @@ class Actions:
         With a real path it is not needed: the drag is born at the first point
         that clears Gecko's threshold, the way it is for a hand.
         """
+        src_frame = source_frame_id or frame_id
+        dst_frame = target_frame_id or frame_id
+        deadline = Deadline(timeout)
         if opts.get("trial"):
             # ⛔ BOTH ENDS, AND NOT ONE EVENT. A drag that only checked the
             # source would answer half the question, and the half it skipped is
@@ -1226,12 +1346,13 @@ class Actions:
             # the target first would measure it on a page the press is about to
             # change - the same reason the real path resolves them separately.
             self._retry(source, lambda f, el, p: p, timeout=timeout,
-                        frame_id=frame_id, **opts)
-            self._retry(target, lambda f, el, p: p, timeout=timeout,
-                        frame_id=frame_id, **opts)
+                        frame_id=src_frame, position=source_position, **opts)
+            self._retry(target, lambda f, el, p: p,
+                        timeout=None if timeout is None else deadline.left(floor=0.05),
+                        frame_id=dst_frame, position=target_position, **opts)
             return None
         start = self._retry(source, lambda f, el, p: p, timeout=timeout,
-                            frame_id=frame_id, **opts)
+                            frame_id=src_frame, position=source_position, **opts)
         # The approach is a path too: the cursor was somewhere before this call,
         # and arriving at the source in one event is the same tell as crossing
         # the page in one.
@@ -1245,7 +1366,9 @@ class Actions:
             self._mouse_event("mouseup", point, buttons=0, click_count=1)
             return point
         try:
-            return self._retry(target, run, timeout=timeout, frame_id=frame_id,
+            return self._retry(target, run,
+                               timeout=None if timeout is None else deadline.left(floor=0.05),
+                               frame_id=dst_frame, position=target_position,
                                **opts)
         except BaseException:
             # ⛔ A button left down poisons EVERY subsequent action: the
@@ -1315,18 +1438,22 @@ class Actions:
         # ⛔ ONE STROKE FOR THE CLICK: each press goes at its planned instant (`at`) and none waits for the reply of the one before
         # it. The release is the press plus its dwell, the next press that plus the gap, and the stroke runs to the end of the last gap.
         at = 0.0
-        with self._stroking() as stroke:
-            for n in range(1, clicks + 1):
-                dwell_ms, gap_ms = plan[n - 1]
-                self._mouse_event("mousedown", point, button=button,
-                                  buttons=self._pressed | BUTTON_MASK[button],
-                                  click_count=n, modifiers=modifiers, at_ms=at)
-                at += max(dwell_ms, 0.0)
-                self._mouse_event("mouseup", point, button=button,
-                                  buttons=self._pressed & ~BUTTON_MASK[button],
-                                  click_count=n, modifiers=modifiers, at_ms=at)
-                at += max(gap_ms, 0.0)
-            stroke.hold_until(at)
+        try:
+            with self._stroking() as stroke:
+                for n in range(1, clicks + 1):
+                    dwell_ms, gap_ms = plan[n - 1]
+                    self._mouse_event("mousedown", point, button=button,
+                                      buttons=self._pressed | BUTTON_MASK[button],
+                                      click_count=n, modifiers=modifiers, at_ms=at)
+                    at += max(dwell_ms, 0.0)
+                    self._mouse_event("mouseup", point, button=button,
+                                      buttons=self._pressed & ~BUTTON_MASK[button],
+                                      click_count=n, modifiers=modifiers, at_ms=at)
+                    at += max(gap_ms, 0.0)
+                stroke.hold_until(at)
+        except ProtocolError as exc:
+            self._translate_detached_mouse_error(exc)
+            raise
 
     def _approach_to_press(self, point, *, modifiers: int = 0) -> int:
         """`_approach`, then the hand's pause before it presses (B271).
@@ -1431,7 +1558,8 @@ class Actions:
             return result
         return self._retry(selector, run, element_id=element_id,
                            states=["visible", "stable", "enabled",
-                                   "editable"],
+                                   "editable", "non-inert"],
+                           needs_point=not opts.get("force"),
                            timeout=timeout, frame_id=frame_id, **opts)
 
     #: What a field holds, for telling whether the page is still changing it.
@@ -1506,6 +1634,17 @@ class Actions:
                 held, still_since = seen, time.monotonic()
 
     # ── the tools ───────────────────────────────────────────────────────────
+    def _translate_detached_mouse_error(self, exc: ProtocolError) -> None:
+        """Translate a late mouse-event timeout on a detached session into TargetClosedError."""
+        if "did not handle mouse event" in str(exc) and (
+            getattr(self.lifecycle, "_detached", False)
+            or getattr(self.lifecycle, "_gone", False)
+            or getattr(self.c, "_closed", False)
+        ):
+            raise TargetClosedError(
+                "Target page, context or browser has been closed"
+            ) from exc
+
     def _stroking(self):
         """The stroke the next events go out in: the one running, or a new one that ends with the block."""
         return Stroke.within(self, self.c, self.session, now=lambda: time.monotonic(), wait=lambda s: time.sleep(s))
@@ -1551,8 +1690,12 @@ class Actions:
             return
         # No bound of its own: the engine answers once the page has handled
         # the event, and bounds that wait itself (`_awaitInputHandled`, 5 s).
-        answer = self.c.send("Page.dispatchMouseEvent", p,
-                             session=self.session, timeout=None) or {}
+        try:
+            answer = self.c.send("Page.dispatchMouseEvent", p,
+                                 session=self.session, timeout=None) or {}
+        except ProtocolError as exc:
+            self._translate_detached_mouse_error(exc)
+            raise
         if self._landing_target is not None:
             # None when a dialog the event opened ended the engine's wait.
             self._landings[event_type] = answer.get("landing")

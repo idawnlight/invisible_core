@@ -65,6 +65,60 @@ ENGINE_DIR_ENV = environment.ENGINE_DIR
 #: unreadable engine and clear_cache(everything=True) removed it.
 STATE_DIRS = ("geoip", "fonts", "security-state")
 
+#: Host XDG cache override variable; read directly so an explicit read-only
+#: `XDG_CACHE_HOME` is honoured instead of silently falling back to `/tmp`.
+_XDG_CACHE_HOME_ENV = "XDG_CACHE_HOME"
+
+
+def _is_writable_dir(path: Path) -> bool:
+    """True when `path` (or its nearest existing ancestor) is a writable directory."""
+    try:
+        cur = path
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+        return cur.is_dir() and os.access(cur, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _is_secure_private_dir(path: Path, uid: int) -> bool:
+    """True when `path` is an existing real directory (not a symlink), owned by
+    `uid`, and not accessible by group or others (`(st_mode & 0o077) == 0`)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(st.st_mode)
+        and stat.S_ISDIR(st.st_mode)
+        and st.st_uid == uid
+        and (st.st_mode & 0o077) == 0
+    )
+
+
+def _temp_cache_fallback(app_name: str) -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    tmp_root = tempfile.gettempdir()
+    if uid is None:
+        return Path(tmp_root) / app_name
+    candidate = Path(tmp_root) / f"{app_name}-{uid}"
+    try:
+        os.mkdir(candidate, 0o700)
+        try:
+            os.chmod(candidate, 0o700)
+        except OSError:
+            pass
+    except FileExistsError:
+        pass
+    except OSError:
+        candidate = None  # type: ignore[assignment]
+    if candidate is not None and _is_secure_private_dir(candidate, uid):
+        return candidate
+    return Path(tempfile.mkdtemp(prefix=f"{app_name}-{uid}-", dir=tmp_root))
+
 
 def cache_root() -> Path:
     """The machine's WRITABLE state: geoip/ and fonts/ (STATE_DIRS), and the
@@ -73,11 +127,22 @@ def cache_root() -> Path:
     INVISIBLE_PLAYWRIGHT_CACHE_DIR overrides it. It was set by the test suite
     and read nowhere, so "isolated" cache tests were operating on the
     developer's real cache; honouring it makes them hermetic on every OS.
+
+    When neither `INVISIBLE_PLAYWRIGHT_CACHE_DIR` nor `XDG_CACHE_HOME` is set
+    and the default user cache directory (under `$HOME`) is not writable, falls
+    back to a per-UID directory under the system temp dir so containers with a
+    read-only or unset `$HOME` still work. Explicit overrides are never
+    silently redirected.
     """
     override = os.environ.get(environment.CACHE_DIR)
     if override:
         return Path(override)
-    return Path(platformdirs.user_cache_dir("invisible-playwright"))
+    default = Path(platformdirs.user_cache_dir("invisible-playwright"))
+    if os.environ.get(_XDG_CACHE_HOME_ENV):
+        return default
+    if _is_writable_dir(default):
+        return default
+    return _temp_cache_fallback("invisible-playwright")
 
 
 def engine_root() -> Path:

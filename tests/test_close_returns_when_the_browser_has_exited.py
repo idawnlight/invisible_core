@@ -552,6 +552,7 @@ _LEADER = textwrap.dedent("""
     while not (os.path.exists(a) and os.path.exists(b)):
         time.sleep(0.01)
     print('up', flush=True)
+    sys.stdin.read()
 """)
 
 
@@ -564,11 +565,12 @@ def test_a_group_is_gone_when_only_a_sender_is_left_in_it(tmp_path):
     started = [tmp_path / "sender_started", tmp_path / "other_started"]
     leader = subprocess.Popen(
         [sys.executable, "-c", _LEADER, str(release), str(never), *map(str, started)],
-        process_group=0, stdout=subprocess.PIPE, text=True)
+        process_group=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert leader.stdout.readline().strip() == "up"
-        leader.wait(timeout=NET)
         tree = P.EngineTree(leader.pid, group=True, poll=leader.poll)
+        leader.stdin.close()
+        leader.wait(timeout=NET)
         # One look (a deadline that is already past): the process that is not a sender is in the group, held by the test.
         assert tree.wait_browser_gone(time.monotonic() - 1) is False, "a process that is not a sender was let be"
         release.write_text("go")

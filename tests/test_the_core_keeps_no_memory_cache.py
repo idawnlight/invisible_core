@@ -42,6 +42,7 @@ EXCEPTIONS: Dict[str, str] = {
     "_owned_dirs:_held_guard": "the lock of the table above",
     "_owned_dirs:_file_locks": "per-path threading locks serializing concurrent installers in this process: synchronization state, not a memo",
     "_owned_dirs:_file_locks_guard": "the lock guarding _file_locks",
+    "chromium_seal:_ANNOUNCED_SUBSTITUTIONS": "prints the substituted Chromium seal notice once; the seal itself is read from disk on every call",
     "pin:_REPAIR_ATTEMPTED": "a guard against repairing the same pin twice in a row; it holds no value a caller reads",
     "process:_registry": "the live children of this process, the thing the reaper has to end: state, not a memo",
     "process:_registry_lock": "the lock of the registry above",

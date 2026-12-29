@@ -128,11 +128,11 @@ def test_a_gl_or_toolkit_variable_of_the_host_does_not_reach_the_engine(name, mo
         assert name not in env, "%s=%s of the host reached the engine" % (name, HOST_TOOLKIT[name])
 
 
-def test_the_toolkit_families_are_dropped_from_a_callers_environment_too():
-    env = build_launch_env({}, base_env={"PATH": "/usr/bin", "HOME": "/home/x", **HOST_TOOLKIT})
+def test_the_toolkit_families_are_dropped_from_a_callers_environment_too(tmp_path):
+    env = build_launch_env({}, base_env={"PATH": "/usr/bin", "HOME": str(tmp_path), **HOST_TOOLKIT})
     assert not [k for k in env if k in HOST_TOOLKIT and k not in WRITTEN_BY_THE_CORE], sorted(k for k in env if k in HOST_TOOLKIT)
     assert not [k for k in WRITTEN_BY_THE_CORE if k not in env or env[k] == HOST_TOOLKIT.get(k)], "the core's value replaces the host's"
-    assert env["PATH"] == "/usr/bin" and env["HOME"] == "/home/x", "only the declared families are filtered"
+    assert env["PATH"] == "/usr/bin" and env["HOME"] == str(tmp_path), "only the declared families are filtered"
 
 
 def test_the_one_toolkit_variable_the_core_writes_is_written_over_the_hosts():

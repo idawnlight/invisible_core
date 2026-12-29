@@ -60,6 +60,59 @@ def _remove_at_exit(root: str, pid: int) -> None:
         _owned_dirs.remove_owned_dir(root)
 
 
+def _away_root() -> str:
+    pid = os.getpid()
+    root = os.path.join(tempfile.gettempdir(), "%s%d" % (AWAY_PREFIX, pid))
+    if _owned_dirs.named_dir(root):
+        atexit.register(_remove_at_exit, root, pid)
+    return root
+
+
+def is_writable_dir(path: str) -> bool:
+    """True when `path` (or its nearest existing ancestor) is a writable directory."""
+    if not path:
+        return False
+    try:
+        cur = os.path.abspath(path)
+        while not os.path.exists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            cur = parent
+        return os.path.isdir(cur) and os.access(cur, os.W_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def ensure_writable_home(env: Dict[str, str], root: Optional[str] = None) -> Dict[str, str]:
+    """On POSIX, when `HOME` is unset or not writable, create writable `home/`,
+    `xdg-cache/`, and `xdg-data/` (`0o700`) under `root` (or the process's owned
+    away root) and point `HOME` (plus `XDG_CACHE_HOME`/`XDG_DATA_HOME` when
+    unset or unwritable) at them while leaving `XDG_DATA_DIRS` intact.
+    """
+    if os.name != "posix":
+        return env
+    home = env.get("HOME", "")
+    if is_writable_dir(home):
+        return env
+    base = root if root is not None else _away_root()
+    home_dir = os.path.join(base, "home")
+    xdg_cache = os.path.join(base, "xdg-cache")
+    xdg_data = os.path.join(base, "xdg-data")
+    for directory in (home_dir, xdg_cache, xdg_data):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    env["HOME"] = home_dir
+    if not is_writable_dir(env.get("XDG_CACHE_HOME", "")):
+        env["XDG_CACHE_HOME"] = xdg_cache
+    if not is_writable_dir(env.get("XDG_DATA_HOME", "")):
+        env["XDG_DATA_HOME"] = xdg_data
+    return env
+
+
 def away_from_the_host() -> Dict[str, str]:
     """The variables that send the toolkit's configuration away from the host's, and the directories they name.
 
@@ -81,12 +134,9 @@ def away_from_the_host() -> Dict[str, str]:
 
     Written on every platform, like `DISPLAY_BACKEND`: the directories and the variables are inert on the Windows build,
     which reads none of them, and a branch on `sys.platform` here is the drift that decision refuses."""
-    pid = os.getpid()
-    root = os.path.join(tempfile.gettempdir(), "%s%d" % (AWAY_PREFIX, pid))
+    root = _away_root()
     config_home = os.path.join(root, "config-home")
     config_dirs = os.path.join(root, "config-dirs")
-    if _owned_dirs.named_dir(root):
-        atexit.register(_remove_at_exit, root, pid)
     for directory in (config_home, config_dirs):
         os.makedirs(directory, mode=0o700, exist_ok=True)
     out = {"XDG_CONFIG_HOME": config_home, "XDG_CONFIG_DIRS": config_dirs,

@@ -48,7 +48,8 @@ def test_the_generated_protocol_has_the_five_domains():
     # 81 since the proxy handshake: `Browser.setNoBrowserProxy`, the explicit "this session has no proxy" that the
     # Juggler waits for (with `Browser.setBrowserProxy`) before it lets a proxied channel start.
     # 82 since firefox-63: `Page.addBinding` (a binding of one page, for page.expose_function); the published firefox-63 declares it.
-    assert len(COMMANDS) == 82, "commands: %d" % len(COMMANDS)
+    # 85 since firefox-162 S7/S8/S11: Browser.applyLivePersona, Page.addScriptTag, Page.addStyleTag.
+    assert len(COMMANDS) == 85, "commands: %d" % len(COMMANDS)
     assert len(EVENTS) == 35, "events: %d" % len(EVENTS)
 
 
@@ -85,7 +86,9 @@ def test_both_proxy_commands_declare_the_measured_udp_exit():
         field = COMMANDS[name]["params"]["fields"]["udp"]
         assert field == {"k": "Optional",
                          "of": {"k": "Enum", "values": ["coherent", "no", "unmeasured"]}}, name
-    assert len(COMMANDS) == 82, "the field adds no command"
+        assert "connectByName" in COMMANDS[name]["params"]["fields"], name
+        assert "port80Connect" in COMMANDS[name]["params"]["fields"], name
+    assert len(COMMANDS) == 85, "commands: %d" % len(COMMANDS)
 
 
 def test_every_protocol_name_this_package_writes_is_declared():

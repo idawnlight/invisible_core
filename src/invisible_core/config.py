@@ -55,6 +55,7 @@ def get_default_stealth_prefs(
     show_cursor: Optional[bool] = None,
     invisible_libraries: bool = True,
     udp_stun_servers: Optional[List[str]] = None,
+    viewport: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """Build a complete ``firefox_user_prefs`` dict for ``firefox.launch()``.
 
@@ -162,7 +163,10 @@ def get_default_stealth_prefs(
     # already derives from the persona it chooses. Passing it made this a second
     # place that had to be kept in step with the persona choice, and call sites
     # that forgot it produced a different profile for the same seed.
-    profile = generate_profile(resolved_seed, pin=pin)
+    if viewport is not None:
+        profile = generate_profile(resolved_seed, pin=pin, viewport=viewport)
+    else:
+        profile = generate_profile(resolved_seed, pin=pin)
     # The same decision a launch makes, from the same exit: one call for the
     # zone, the language and the address, so the three cannot disagree.
     geo = prepare_session_geo(timezone, proxy, locale, seed=resolved_seed,

@@ -22,15 +22,28 @@ from ._fpforge import (
     Profile,
     ScreenProfile,
     WebGLProfile,
+    WINDOWS_VERSIONS,
     generate_profile,
+    usable_viewport_for_panel,
+    validate_viewport_dict,
+    validate_viewport_for_screen,
+    validate_windows_version,
 )
-from ._webgl_personas import forced_gpu_class, select_persona, render_noise_seed
+from ._webgl_personas import (
+    forced_gpu_class,
+    gpu_media_capabilities,
+    render_noise_seed,
+    select_persona,
+)
 from .prefs import (
+    COMPOSER_STAMP_PREF,
+    CURRENT_COMPOSER_STAMP,
     context_geometry,
     ComposedPrefs,
     compose_session_prefs,
     humanize_prefs,
     translate_profile_to_prefs,
+    validate_composed_prefs_stamp,
 )
 from .download import ensure_binary
 from ._geoip_db import ensure_geoip_mmdb
@@ -44,11 +57,30 @@ from ._geo import (
     ip_to_timezone,
     prepare_session_geo,
     resolve_session_timezone,
+    timezone_to_country,
 )
 from ._locale import SessionLocale, decide_session_locale
 from ._cookies import persona_cookies
 from ._headless import DESKTOP_ENV, make_virtual_display
-from ._proxy import configure_proxy, parse_proxy, ProxyEndpoint
+from ._proxy import (
+    ProxyEndpoint,
+    configure_proxy,
+    parse_proxy,
+    probe_http_port80_connect,
+    probe_proxy_capabilities,
+    probe_socks5_connect_by_name,
+)
+from ._windows_tz import validate_windows_timezone, windows_timezone_name
+from ._paths import MAX_PROFILE_DIR_LENGTH, validate_profile_dir
+from ._live_persona import (
+    LIVE_PERSONA_FIELDS,
+    PERSONA_FILENAME,
+    STARTUP_ONLY_FIELDS,
+    LivePersonaPatch,
+    initial_persona_snapshot,
+    validate_live_persona_update,
+    write_persona_file,
+)
 from .config import get_default_args, get_default_stealth_prefs
 from .session_seed import record_session_seed, resolve_session_seed
 from .constants import BINARY_VERSION, FIREFOX_UPSTREAM_VERSION
@@ -107,13 +139,22 @@ __all__ = [
     "AudioProfile",
     "CodecProfile",
     "WebGLProfile",
+    "WINDOWS_VERSIONS",
+    "usable_viewport_for_panel",
+    "validate_viewport_dict",
+    "validate_viewport_for_screen",
+    "validate_windows_version",
     # webgl personas
     "forced_gpu_class",
+    "gpu_media_capabilities",
     "select_persona",
     "render_noise_seed",
     # prefs
     "translate_profile_to_prefs",
     "compose_session_prefs",
+    "COMPOSER_STAMP_PREF",
+    "CURRENT_COMPOSER_STAMP",
+    "validate_composed_prefs_stamp",
     "context_geometry",
     "ComposedPrefs",
     "humanize_prefs",
@@ -138,11 +179,27 @@ __all__ = [
     "persona_cookies",
     "discover_egress_ip",
     "ip_to_timezone",
+    "timezone_to_country",
+    "validate_windows_timezone",
+    "windows_timezone_name",
     "GeoTimezoneError",
     # proxy + headless helpers
     "configure_proxy",
     "parse_proxy",
     "ProxyEndpoint",
+    "probe_socks5_connect_by_name",
+    "probe_http_port80_connect",
+    "probe_proxy_capabilities",
+    # profile path validation & live persona (S12 / S13)
+    "MAX_PROFILE_DIR_LENGTH",
+    "validate_profile_dir",
+    "PERSONA_FILENAME",
+    "LIVE_PERSONA_FIELDS",
+    "STARTUP_ONLY_FIELDS",
+    "LivePersonaPatch",
+    "initial_persona_snapshot",
+    "write_persona_file",
+    "validate_live_persona_update",
     "DESKTOP_ENV",
     "make_virtual_display",
     # direct-launch helpers (used by the wrapper; used by the profile manager

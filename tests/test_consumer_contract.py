@@ -94,14 +94,22 @@ CONTRACT = {
         "record_session_seed", "resolve_session_seed",
         "_geo",
         "configure_proxy", "ensure_binary",
-        "parse_proxy",
+        "ProxyEndpoint", "parse_proxy",
         "ensure_geoip_mmdb",
         "update_security_state",
         "get_default_args", "get_default_stealth_prefs",
         "make_virtual_display", "network_to_declare", "prepare_session_geo",
         "resolve_session_timezone",
         "compose_session_prefs",
+        "COMPOSER_STAMP_PREF", "CURRENT_COMPOSER_STAMP",
+        "validate_composed_prefs_stamp",
         "context_geometry",
+        "usable_viewport_for_panel",
+        "validate_viewport_dict", "validate_viewport_for_screen",
+        "validate_windows_timezone",
+        "validate_profile_dir",
+        "initial_persona_snapshot", "write_persona_file",
+        "validate_live_persona_update",
     },
     "invisible_core._fpforge": {
         "Profile", "generate_profile",
@@ -183,6 +191,11 @@ CONTRACT = {
                                          "NavigationInterrupted",
                                          "NavigationMark"},
     "invisible_core.seedmix": {"sub_seed"},
+    "invisible_core.chromium_seal": {
+        "ChromiumSeal", "chromium_engine_problems", "host_sys_key",
+        "iter_cached_chromium_engines", "load_chromium_seal_obj",
+        "probe_chromium_binary", "verify_chromium_engine",
+    },
     "invisible_core.seal": {
         "EngineMismatch", "active_seal", "engine_problems", "verify_engine",
     },
@@ -368,3 +381,37 @@ def test_the_language_decision_is_exported_and_its_old_names_are_gone():
         assert name not in invisible_core.__all__, name
         assert not hasattr(invisible_core, name), (
             f"{name} is back: the language would have two answers again")
+
+
+def test_s8d_s12_s13_public_helpers_are_exported():
+    """All public helpers introduced for S8d, S12, and S13 are exported on invisible_core."""
+    import invisible_core
+
+    expected = (
+        "timezone_to_country",
+        "probe_socks5_connect_by_name",
+        "probe_http_port80_connect",
+        "gpu_media_capabilities",
+        "WINDOWS_VERSIONS",
+        "validate_windows_version",
+        "usable_viewport_for_panel",
+        "validate_viewport_dict",
+        "validate_viewport_for_screen",
+        "validate_windows_timezone",
+        "windows_timezone_name",
+        "MAX_PROFILE_DIR_LENGTH",
+        "validate_profile_dir",
+        "COMPOSER_STAMP_PREF",
+        "CURRENT_COMPOSER_STAMP",
+        "validate_composed_prefs_stamp",
+        "PERSONA_FILENAME",
+        "LIVE_PERSONA_FIELDS",
+        "STARTUP_ONLY_FIELDS",
+        "LivePersonaPatch",
+        "initial_persona_snapshot",
+        "write_persona_file",
+        "validate_live_persona_update",
+    )
+    for name in expected:
+        assert name in invisible_core.__all__, f"{name} missing from invisible_core.__all__"
+        assert hasattr(invisible_core, name), f"{name} missing from invisible_core"

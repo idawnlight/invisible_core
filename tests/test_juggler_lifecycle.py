@@ -738,3 +738,52 @@ def test_an_after_without_a_before_does_not_go_below_zero():
     since = v.mark("F1")
     v.wait_for_action_signals("F1", since, timeout=1)
     assert v._link_clicks == 0
+
+
+def test_begin_content_clears_post_commit_states_and_resets_quiet_window():
+    c, v = lifecycle()
+    events(v,
+           ("Page.frameAttached", {"frameId": "F1"}),
+           ("Page.navigationCommitted", {"frameId": "F1", "navigationId": "A",
+                                         "url": "about:blank", "name": ""}),
+           ("Page.eventFired", {"frameId": "F1", "name": "DOMContentLoaded"}),
+           ("Page.eventFired", {"frameId": "F1", "name": "load"}))
+    v.frames["F1"].states.update({"networkidle", "networkidle2"})
+    v._last_activity = time.monotonic() - 10.0
+    v._last_crowded = time.monotonic() - 10.0
+
+    before = time.monotonic()
+    v.begin_content("F1")
+    assert v.frames["F1"].states == {"commit"}
+    assert v._last_activity >= before
+    assert v._last_crowded >= before
+
+
+def test_finish_content_marks_reached_states_and_settles_networkidle():
+    c, v = lifecycle()
+    announced = []
+    v.announce = lambda what, fid, url=None, **detail: announced.append((what, fid))
+    events(v,
+           ("Page.frameAttached", {"frameId": "F1"}),
+           ("Page.navigationCommitted", {"frameId": "F1", "navigationId": "A",
+                                         "url": "about:blank", "name": ""}),
+           ("Page.eventFired", {"frameId": "F1", "name": "load"}))
+    v.begin_content("F1")
+    assert "load" not in v.frames["F1"].states
+    assert "domcontentloaded" not in v.frames["F1"].states
+
+    # Only domcontentloaded reached so far: load must remain unset.
+    v.finish_content("F1", ("commit", "domcontentloaded"))
+    assert v.frames["F1"].states == {"commit", "domcontentloaded"}
+
+    # Reaching load implies domcontentloaded and schedules networkidle settling.
+    v.begin_content("F1")
+    t0 = time.monotonic()
+    v.finish_content("F1", ("load",))
+    assert {"commit", "domcontentloaded", "load"}.issubset(v.frames["F1"].states)
+    assert "networkidle" not in v.frames["F1"].states
+    v.wait_for_state("F1", "networkidle", timeout=IDLE_QUIET + 2.0)
+    assert time.monotonic() - t0 >= IDLE_QUIET * 0.8
+    assert ("networkidle", "F1") in announced
+    v.detach()
+

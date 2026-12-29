@@ -33,12 +33,15 @@ Sampling is deterministic per stealth_seed via a private random.Random.
 import json
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .. import _retail
 from ..constants import (APPVERSION_OVERRIDE, OSCPU_OVERRIDE, PLATFORM_OVERRIDE,
-                         TASKBAR_PX, USER_AGENT)
-from ._network import Network, Node
+                         TASKBAR_PX, USER_AGENT, WINDOW_FRAME_BY_DPR,
+                         declared_maximized_ui)
+from ..seedmix import sub_seed
+from ..window_frame import offers_scale
+from ._network import Network, Node, _parent_key, _weighted_pick
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -390,6 +393,182 @@ def derive_cleartype_tuning(seed: int) -> Tuple[int, int]:
     return int(last["value"][0]), int(last["value"][1])
 
 
+#: Curated real Windows 11 24H2 Patch Tuesday builds (10.0.26100.<ubr>).
+WINDOWS_VERSIONS: Tuple[str, ...] = (
+    "10.0.26100.1742",
+    "10.0.26100.2033",
+    "10.0.26100.2314",
+    "10.0.26100.2605",
+    "10.0.26100.2894",
+    "10.0.26100.3194",
+    "10.0.26100.3476",
+    "10.0.26100.3775",
+    "10.0.26100.4061",
+    "10.0.26100.4349",
+)
+
+
+def derive_windows_version(seed: int) -> str:
+    """Deterministic Windows 11 24H2 NT version string (``10.0.26100.<ubr>``)
+    from its own tagged ``sub_seed`` stream so zero existing RNG draws shift."""
+    idx = sub_seed(int(seed), "windows_version") % len(WINDOWS_VERSIONS)
+    return WINDOWS_VERSIONS[idx]
+
+
+#: Typical WASAPI shared-mode hardware/engine FIFO frame offsets at 48 kHz.
+_WASAPI_FIFO_48K: Tuple[int, ...] = (0, 64, 96, 128, 192, 240, 256, 320, 384, 448, 512)
+
+
+def derive_audio_output_latency_frames(seed: int, sample_rate: int, output_latency_ms: int) -> int:
+    """Deterministic WASAPI-exact output latency in audio frames, coherent with
+    ``(sample_rate, output_latency_ms)``, from its own tagged ``sub_seed`` stream."""
+    rate = int(sample_rate)
+    ms = int(output_latency_ms)
+    base = max(1, int(round(rate * ms / 1000.0)))
+    idx = sub_seed(int(seed), "audio.output_latency_frames") % len(_WASAPI_FIFO_48K)
+    fifo = int(round(_WASAPI_FIFO_48K[idx] * (rate / 48000.0)))
+    return max(1, base + fifo)
+
+
+def usable_viewport_for_panel(
+    width: int,
+    height: int,
+    dpr: float,
+    taskbar_px: int = TASKBAR_PX,
+) -> Tuple[int, int]:
+    """Return the maximized-window usable CSS viewport ``(w, h)`` for a panel."""
+    if dpr not in WINDOW_FRAME_BY_DPR:
+        raise ValueError(
+            "Windows does not offer the display scale %r: the scales it "
+            "offers are %s (constants.WINDOW_FRAME_BY_DPR)"
+            % (dpr, ", ".join(str(k) for k in WINDOW_FRAME_BY_DPR))
+        )
+    if not offers_scale(dpr, width, height):
+        raise ValueError(
+            "Windows does not offer %d%% on a %dx%d screen"
+            % (round(dpr * 100), width, height)
+        )
+    frame = WINDOW_FRAME_BY_DPR[dpr]
+    css_width = int(width / dpr + 0.5)
+    taskbar_device = int(taskbar_px * dpr + 0.5)
+    avail_device_height = height - taskbar_device
+    css_avail_height = int(avail_device_height / dpr + 0.5)
+    ui = declared_maximized_ui(frame, css_avail_height)
+    usable_h = int((avail_device_height - ui) / dpr + 0.5)
+    return (css_width, usable_h)
+
+
+def validate_viewport_dict(viewport: Any) -> Tuple[int, int]:
+    """Strictly validate a launch ``viewport`` mapping and return ``(width, height)``.
+
+    Rejects non-mappings, missing keys, booleans, non-integers, and values ``<= 0``.
+    """
+    if not isinstance(viewport, Mapping):
+        raise ValueError(
+            f"viewport must be a mapping with 'width' and 'height', got {type(viewport).__name__}"
+        )
+    if "width" not in viewport or "height" not in viewport:
+        raise ValueError(
+            f"viewport must contain both 'width' and 'height' keys, got {sorted(viewport.keys())}"
+        )
+    w = viewport["width"]
+    h = viewport["height"]
+    if type(w) is not int or w <= 0:
+        raise ValueError(
+            f"viewport['width'] must be a positive integer (not bool), got {w!r}"
+        )
+    if type(h) is not int or h <= 0:
+        raise ValueError(
+            f"viewport['height'] must be a positive integer (not bool), got {h!r}"
+        )
+    return (w, h)
+
+
+def validate_viewport_for_screen(
+    viewport: Any,
+    usable_viewport: Tuple[int, int],
+    screen_size: Tuple[int, int],
+) -> Tuple[int, int]:
+    """Validate that ``viewport`` fits inside ``usable_viewport`` on ``screen_size``."""
+    req_w, req_h = validate_viewport_dict(viewport)
+    use_w, use_h = int(usable_viewport[0]), int(usable_viewport[1])
+    scr_w, scr_h = int(screen_size[0]), int(screen_size[1])
+    if req_w > use_w or req_h > use_h:
+        raise ValueError(
+            f"requested viewport {req_w}x{req_h} exceeds the usable viewport "
+            f"{use_w}x{use_h} of the {scr_w}x{scr_h} screen"
+        )
+    return (req_w, req_h)
+
+
+def _all_cpt_screen_rows() -> List[Dict[str, Any]]:
+    """Deduplicated union of all screen CPT rows, preserving order and summed weight."""
+    by_panel: Dict[Tuple[int, int, float], Dict[str, Any]] = {}
+    for rows in _CPT_SCREEN.values():
+        for row in rows:
+            v = row["value"]
+            key = (int(v["w"]), int(v["h"]), float(v["dpr"]))
+            if key not in by_panel:
+                by_panel[key] = {"value": dict(v), "prob": float(row["prob"])}
+            else:
+                by_panel[key]["prob"] += float(row["prob"])
+    return list(by_panel.values())
+
+
+def _sample_network_with_viewport(
+    rng: random.Random,
+    fixed_gpu_class: Optional[str],
+    req_w: int,
+    req_h: int,
+) -> Dict[str, Any]:
+    """Sample the Bayesian network while constraining the ``screen`` node so its
+    usable viewport is at least ``(req_w, req_h)``."""
+    evidence = {"gpu_class": fixed_gpu_class} if fixed_gpu_class else {}
+    context: Dict[str, Any] = {}
+    for node in _NETWORK.nodes:
+        if node.name in evidence:
+            context[node.name] = evidence[node.name]
+        elif node.name == "screen":
+            key = _parent_key(node.parents, context)
+            cell_rows = _CPT_SCREEN.get(key) or []
+            matching = [
+                row for row in cell_rows
+                if usable_viewport_for_panel(
+                    int(row["value"]["w"]), int(row["value"]["h"]), float(row["value"]["dpr"])
+                )[0] >= req_w
+                and usable_viewport_for_panel(
+                    int(row["value"]["w"]), int(row["value"]["h"]), float(row["value"]["dpr"])
+                )[1] >= req_h
+            ]
+            if not matching:
+                all_rows = _all_cpt_screen_rows()
+                matching = [
+                    row for row in all_rows
+                    if usable_viewport_for_panel(
+                        int(row["value"]["w"]), int(row["value"]["h"]), float(row["value"]["dpr"])
+                    )[0] >= req_w
+                    and usable_viewport_for_panel(
+                        int(row["value"]["w"]), int(row["value"]["h"]), float(row["value"]["dpr"])
+                    )[1] >= req_h
+                ]
+                if not matching:
+                    usable_all = [
+                        usable_viewport_for_panel(
+                            int(r["value"]["w"]), int(r["value"]["h"]), float(r["value"]["dpr"])
+                        )
+                        for r in all_rows
+                    ]
+                    max_w, max_h = max(usable_all, key=lambda wh: (wh[0] * wh[1], wh[0], wh[1]))
+                    raise ValueError(
+                        f"requested viewport {req_w}x{req_h} cannot fit any available "
+                        f"screen persona (max available usable viewport is {max_w}x{max_h})"
+                    )
+            context["screen"] = _weighted_pick(matching, rng)
+        else:
+            context[node.name] = node.sample(context, rng)
+    return context
+
+
 class Forge:
     """Fingerprint forge - single seed → coherent bundle."""
 
@@ -397,12 +576,20 @@ class Forge:
         self.seed = int(seed)
         self._rng = random.Random(self.seed)
 
-    def sample(self, fixed_gpu_class: Optional[str] = None) -> Dict[str, Any]:
+    def sample(
+        self,
+        fixed_gpu_class: Optional[str] = None,
+        *,
+        viewport: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
         # fixed_gpu_class pins gpu_class so the WHOLE bundle (cores/screen/fonts) is
         # drawn coherently for the WebGL persona's class we expose on Windows/mac.
         # The default (no fix) path calls _NETWORK.sample(rng) with one arg so existing
         # monkeypatches/tests keep working.
-        if fixed_gpu_class:
+        if viewport is not None:
+            req_w, req_h = validate_viewport_dict(viewport)
+            bundle = _sample_network_with_viewport(self._rng, fixed_gpu_class, req_w, req_h)
+        elif fixed_gpu_class:
             bundle = _NETWORK.sample(self._rng, evidence={"gpu_class": fixed_gpu_class})
         else:
             bundle = _NETWORK.sample(self._rng)
@@ -436,6 +623,9 @@ class Forge:
             # Audio (independent joint)
             "audio_sample_rate": int(audio["rate"]),
             "audio_output_latency_ms": int(audio["latency"]),
+            "audio_output_latency_frames": derive_audio_output_latency_frames(
+                self.seed, int(audio["rate"]), int(audio["latency"])
+            ),
             "audio_max_channel_count": int(audio["channels"]),
             # Codec prefs (joint, coherent with GPU class). All 5 are
             # JS-visible: av1/webm_encoder via canPlayType/MediaRecorder,
@@ -472,6 +662,13 @@ class Forge:
         }
 
 
-def sample(seed: int, fixed_gpu_class: Optional[str] = None) -> Dict[str, Any]:
-    """Convenience: `Forge(seed).sample(fixed_gpu_class)`."""
+def sample(
+    seed: int,
+    fixed_gpu_class: Optional[str] = None,
+    *,
+    viewport: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Convenience: `Forge(seed).sample(fixed_gpu_class, viewport=viewport)`."""
+    if viewport is not None:
+        return Forge(seed).sample(fixed_gpu_class, viewport=viewport)
     return Forge(seed).sample(fixed_gpu_class)

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import _engine_env
 from . import environment
 from ._headless import DESKTOP_ENV
+from ._paths import validate_profile_dir
 from ._webrtc_network import network_to_declare
 
 _TOU_ACCEPTED_DATE_KEY = "termsofuse.acceptedDate"
@@ -98,12 +99,13 @@ def write_user_js(profile_dir: "str | os.PathLike[str]", prefs: Dict[str, Any], 
     first real run. Bytes, not text: a text-mode write on Windows translates
     every newline, and a prefs file is read by the browser, not by git.
     """
-    d = Path(profile_dir)
+    d = validate_profile_dir(profile_dir)
     d.mkdir(parents=True, exist_ok=True)
     out = d / "user.js"
     lines = [
         f"user_pref({json.dumps(k)}, {_pref_literal(k, _fresh_tou_accepted_date(v) if k == _TOU_ACCEPTED_DATE_KEY else v)});"
         for k, v in prefs.items()
+        if not k.startswith("invisible.server.")
     ]
     out.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     # ⛔ THE SECURITY STATE (the intermediates, OneCRL and the CRLite filters a retail Firefox has in `cert_storage` from its first second) IS PLACED HERE, AND ONLY
@@ -177,6 +179,7 @@ def build_launch_env(
     if network_declared:
         env.setdefault(environment.WEBRTC_NETWORK, network_declared)
     env.update(_engine_env.declared(prefs.get("intl.locale.requested")))
+    _engine_env.ensure_writable_home(env)
     env.pop(DESKTOP_ENV, None)
     for k, v in (display_env or {}).items():
         if v is None:
@@ -371,6 +374,8 @@ def build_launch_plan(
     # The engine's launch line WITHOUT the profile (`[binary, ...]`; the core appends `-profile <work profile>`). Used only when the core must GENERATE the security state
     # (a changed engine and no cached generation for it); None is invisible's own launch line, `[binary, -headless, -no-remote]`.
     engine_argv: Optional[List[str]] = None,
+    # Optional launch viewport constraint ``{"width": int, "height": int}``: forces screen sampling to fit or rejects impossible sizes.
+    viewport: Optional[Dict[str, int]] = None,
 ) -> LaunchPlan:
     """The single direct-launch entry point (no Playwright, no Qt).
 
@@ -427,7 +432,10 @@ def build_launch_plan(
     # is the geo decision's, like the timezone.
     geo = prepare_session_geo(timezone, proxy, locale, seed=seed,
                                udp_stun_servers=udp_stun_servers)
-    fp = generate_profile(seed=seed, pin=pin)
+    if viewport is not None:
+        fp = generate_profile(seed=seed, pin=pin, viewport=viewport)
+    else:
+        fp = generate_profile(seed=seed, pin=pin)
     # One composition for all three entry points (prefs.py). This path takes the
     # proxy layer and the hard-kill layer; it does NOT write the humanize prefs,
     # which is what humanize=None means - see compose_session_prefs.

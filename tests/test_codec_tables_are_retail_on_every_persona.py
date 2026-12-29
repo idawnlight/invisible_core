@@ -17,7 +17,8 @@ from types import SimpleNamespace
 import pytest
 
 import invisible_core
-from invisible_core.prefs import _WIN_DECODING_INFO, _apply_codecs
+from invisible_core._webgl_personas import gpu_media_capabilities
+from invisible_core.prefs import _apply_codecs
 
 pytestmark = pytest.mark.unit
 
@@ -41,9 +42,15 @@ def windows_renderers():
 @pytest.mark.parametrize("renderer", windows_renderers())
 def test_every_persona_keeps_retail_windows_answers(renderer):
     support, info = tables(renderer)
-    for mime in ("video/avc", "video/vp8", "video/vp9", "video/av1"):
+    caps = gpu_media_capabilities(renderer)
+    for mime in ("video/avc", "video/vp8", "video/vp9"):
         assert support[mime] == "swhw", (renderer, mime)
-    assert info == _WIN_DECODING_INFO
+    expected_av1_support = "swhw" if caps["hw_av1_decode"] else "sw"
+    assert support["video/av1"] == expected_av1_support, (renderer, support["video/av1"])
+    expected_av1_code = "111" if caps["hw_av1_decode"] else "110"
+    info_map = dict(line.rsplit("|", 1) for line in info.split(chr(10)))
+    assert info_map["video/mp4|av01"] == expected_av1_code, (renderer, info_map["video/mp4|av01"])
+    assert info_map["video/webm|av01"] == expected_av1_code, (renderer, info_map["video/webm|av01"])
 
 
 def test_av1_off_is_no():

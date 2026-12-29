@@ -180,6 +180,8 @@ class Frame:
 class Lifecycle:
     """Follows a single page. Hooks into a `Connection`'s events."""
 
+    _crashed = False
+
     def __init__(self, connection, session: str):
         self.c = connection
         self.session = session
@@ -235,6 +237,8 @@ class Lifecycle:
         self._gone = False
         #: The page this follows went away (`detach`): no event will come for it, and a wait says so instead of waiting.
         self._detached = False
+        #: The page's content process crashed (`on_crashed`): active waits wake immediately with TargetClosedError("Page crashed").
+        self._crashed = False
         # ⛔ REGISTERED, NOT CHAINED, and the difference is not style: this
         # used to capture the previous `on_event` and install a closure over
         # it, so every page added a nested call to the delivery of every
@@ -267,6 +271,20 @@ class Lifecycle:
             self._gone = True
             self._cv.notify_all()
 
+    def on_crashed(self) -> None:
+        """The page's content process crashed: wake every active wait so it
+        raises `TargetClosedError("Page crashed")`."""
+        with self._cv:
+            self._crashed = True
+            self._clock.cancel(self)
+            self._settle_pending = False
+            self._cv.notify_all()
+
+    def clear_crashed(self) -> None:
+        """Clear the crashed flag when a recovery navigation starts."""
+        with self._cv:
+            self._crashed = False
+
     def _check_alive(self, waiting_for: str,
                      began: Optional[int] = None) -> None:
         """Raise if the connection ended: what is awaited can no longer come.
@@ -277,6 +295,8 @@ class Lifecycle:
         arrived after the wait began (`began`, the count it read then): the
         dialog that ends Marionette's navigation wait (`navigate.sys.mjs`,
         `onPromptOpened`), for the client that asked for it."""
+        if self._crashed:
+            raise TargetClosedError("Page crashed")
         if self._gone:
             raise TargetClosedError(
                 "the browser closed while waiting for %s" % waiting_for)
@@ -301,6 +321,9 @@ class Lifecycle:
 
     # ── event intake ────────────────────────────────────────────────────────
     def _on_event(self, method: str, p: dict) -> None:
+        if method == "Page.crashed":
+            self.on_crashed()
+            return
         with self._cv:
             if self.c.ends_waits(self.session, method, p):
                 self._interruptions += 1
@@ -443,6 +466,8 @@ class Lifecycle:
             f = self._frame(p["frameId"])
             if f is None:
                 return None
+            if f.parent is None or f.id == self.main_frame:
+                self._crashed = False
             nav = p.get("navigationId")
             # ⛔ Only a NEW document retires them. A commit without an id, or
             # the id this frame committed last, is the same document
@@ -635,6 +660,39 @@ class Lifecycle:
                 self.main_frame = fid
         return self.frames[fid]
 
+    def begin_content(self, frame_id: str) -> None:
+        """Clear post-commit load states on `frame_id` before `document.open/write/close`
+        and restart the network-quiet clock so pre-write states cannot satisfy new waits."""
+        with self._cv:
+            f = self.frames.get(frame_id)
+            if f is not None:
+                for state in ("domcontentloaded", "load", "networkidle", "networkidle2"):
+                    f.states.discard(state)
+            self._forget_requests({frame_id})
+            now = time.monotonic()
+            self._last_activity = now
+            self._last_crowded = now
+            self._cv.notify_all()
+
+    def finish_content(self, frame_id: str, reached) -> None:
+        """Record the load states reached by `set_content`, restart quiet timestamps,
+        trigger `_settle()` for `networkidle`, and wake waiters."""
+        with self._cv:
+            f = self.frames.get(frame_id)
+            if f is not None:
+                for state in reached:
+                    if state in STATES:
+                        f.states.add(state)
+                if "load" in f.states:
+                    f.states.add("domcontentloaded")
+                if "domcontentloaded" in f.states:
+                    f.states.add("commit")
+            now = time.monotonic()
+            self._last_activity = now
+            self._last_crowded = now
+            self._settle()
+            self._cv.notify_all()
+
     # ── waiting ─────────────────────────────────────────────────────────────
     def _reached(self, f: Frame, state: str) -> bool:
         # One rule for the four: networkidle is born in `_settle`, the
@@ -711,6 +769,8 @@ class Lifecycle:
         deadline = Deadline(timeout)
         with self._cv:
             while True:
+                if self._crashed:
+                    raise TargetClosedError("Page crashed")
                 f = self.frames.get(frame_id)
                 if f is not None and f.same_document != since.same_document:
                     return None
@@ -750,6 +810,8 @@ class Lifecycle:
             if began is None:
                 began = self._interruptions
             while True:
+                if self._crashed:
+                    raise TargetClosedError("Page crashed")
                 f = self.frames.get(frame_id)
                 if f is not None and f.navigation != previous:
                     return f.navigation
@@ -779,6 +841,8 @@ class Lifecycle:
         deadline = Deadline(timeout)
         with self._cv:
             while True:
+                if self._crashed:
+                    raise TargetClosedError("Page crashed")
                 f = self.frames.get(frame_id)
                 if self._link_clicks == 0:
                     if (f is None or f.navigation == since.navigation
@@ -879,6 +943,8 @@ class Lifecycle:
             if began is None:
                 began = self._interruptions
             while True:
+                if self._crashed:
+                    raise TargetClosedError("Page crashed")
                 f = self.frames.get(frame_id)
                 decided = None
                 if f is not None:
@@ -903,6 +969,8 @@ class Lifecycle:
                                 'navigation to "%s"'
                                 % ('to "%s"' % url if url else navigation,
                                    f.asked_url), navigation)
+                        if f.aborted[navigation] == "Page crashed":
+                            raise TargetClosedError("Page crashed")
                         raise NavigationError(f.aborted[navigation], navigation)
                     if navigation is not None:
                         decided = f.outcome(navigation, after)
@@ -1001,6 +1069,8 @@ class Lifecycle:
         # navigation before its reply arrives, and a dialog that opens while
         # the command is on its way ends the wait.
         with self._cv:
+            if fid == self.main_frame:
+                self._crashed = False
             f = self._frame(fid)
             if f is None:
                 raise RuntimeError("Frame was detached: %s is not attached to the "

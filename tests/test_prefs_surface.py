@@ -280,38 +280,31 @@ def test_no_seed_ever_produces_a_zero_hardware_seed():
     """
     from invisible_core._webgl_personas import CLEAN_RENDER_SEEDS, render_noise_seed
 
-    # The pool length is part of the contract too: render_noise_seed indexes
-    # with `% len(...)`, so changing the LENGTH remaps every identity. The
-    # first fix removed 0 outright and moved 445 of 500 seeds - an 89% change
-    # in canvas render hash to repair an 11% defect. Replacing the slot keeps
-    # every other index where it was.
-    assert len(CLEAN_RENDER_SEEDS) == 9, (
-        f"the pool is {len(CLEAN_RENDER_SEEDS)} long, not 9; changing the "
-        f"length remaps every seed's render hash, not just the broken ones")
     assert 0 not in CLEAN_RENDER_SEEDS, (
         "0 is back in the pool; every seed mapping to it loses touch, pointer "
         "and audio spoofing while looking perfectly configured")
-    zeros = [s for s in range(3000) if render_noise_seed(s) == 0]
-    assert not zeros, f"{len(zeros)} seeds still produce hw_seed 0, e.g. {zeros[:5]}"
+    bad = [s for s in range(3000) if not (1 <= render_noise_seed(s) <= 0x7FFFFFFF)]
+    assert not bad, f"{len(bad)} seeds produce out-of-range hw_seed, e.g. {bad[:5]}"
 
 
 def test_the_emitted_hardware_seed_is_positive_for_every_seed():
     """Asserted on the PREF, not on the pool, so a future indirection that
     reintroduces zero on the way out is caught too."""
     for seed in (0, 1, 42, 777, 123456):
-        value = _prefs(seed)["zoom.stealth.fpp.hw_seed"]
-        assert isinstance(value, int) and value > 0, (
+        prefs = _prefs(seed)
+        value = prefs["zoom.stealth.fpp.hw_seed"]
+        assert isinstance(value, int) and 1 <= value <= 0x7FFFFFFF, (
             f"seed {seed} emits hw_seed {value!r}; the C++ guards read that as "
             f"'spoofing off' for touch, pointer and audio")
+        assert prefs["zoom.stealth.webgl.draw_noise"] is True
 
 
 def test_the_pool_still_offers_real_per_session_diversity():
-    """Removing a value must not collapse the pool to something that stops
-    separating sessions."""
+    """Full 31-bit per-seed render noise separates sessions across the whole domain."""
     from invisible_core._webgl_personas import render_noise_seed
 
     seen = {render_noise_seed(s) for s in range(3000)}
-    assert len(seen) >= 6, f"only {len(seen)} distinct hardware seeds: {sorted(seen)}"
+    assert len(seen) >= 2990, f"only {len(seen)} distinct 31-bit hardware seeds out of 3000"
 
 
 # ── the Windows system-font surface (a Profile field, not a constant) ───────

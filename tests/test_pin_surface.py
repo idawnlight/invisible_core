@@ -77,6 +77,23 @@ def _perturb(key, value, profile):
                     if g == profile.font.cleartype_gamma and c != value)
     if key == "font.system_text_quality":
         return next(q for q in SYSTEM_TEXT_QUALITIES if q != value)
+    if key == "font.cleartype_level":
+        return 50 if value != 50 else 100
+    if key == "font.cleartype_pixel_structure":
+        return 2 if value != 2 else 0
+    if key == "font.cleartype_rendering_mode":
+        return 1 if value != 1 else 0
+    if key == "font.ui_size":
+        return "13" if str(value) != "13" else "14"
+    if key == "screen.color_depth":
+        return 30 if value != 30 else 24
+    if key == "desktop.windows_version":
+        from invisible_core._fpforge.profile import WINDOWS_VERSIONS
+        return next(v for v in WINDOWS_VERSIONS if v != profile.windows_version)
+    if key == "hardware.disk_mb":
+        return 4096
+    if key == "hardware.disk_gb":
+        return 4
     if isinstance(value, bool):
         return not value
     if isinstance(value, int):

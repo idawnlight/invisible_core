@@ -725,12 +725,14 @@ def test_a_group_is_waited_for_and_ended_whole_with_nothing_listed(monkeypatch):
     leader = subprocess.Popen(
         [sys.executable, "-c",
          "import subprocess, sys; "
-         "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); print('up', flush=True)"],
-        process_group=0, stdout=subprocess.PIPE, text=True)
+         "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+         "print('up', flush=True); sys.stdin.read()"],
+        process_group=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert leader.stdout.readline().strip() == "up"
-        leader.wait(timeout=10)
         tree = P.EngineTree(leader.pid, group=True, poll=leader.poll)
+        leader.stdin.close()
+        leader.wait(timeout=10)
         assert tree._group_alive(), "the child the leader left behind is not in its group"
         assert tree.end(timeout=5) == 1
         assert not tree._group_alive()

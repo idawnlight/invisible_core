@@ -44,6 +44,8 @@ ALLOWED = {
         "a duration in seconds (the humanize cap, for example '1.5')",
     "zoom.stealth.fonts.manifest":
         "the font table text: metric numbers and the format revision of its own header",
+    "zoom.stealth.os.windows_version":
+        "the seed-derived Windows NT build string ('10.0.<build>.<ubr>') the persona claims, not the engine version",
 }
 SEEDS = tuple(range(1, 31)) + (777, 123456, 2_000_000_001)
 

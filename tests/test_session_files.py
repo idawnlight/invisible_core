@@ -120,11 +120,11 @@ def test_the_sweep_never_raises(tmp_path):
     assert sweep_owned_dirs((PROFILE_PREFIX,), str(tmp_path / "missing")) == []
 
 
-def test_a_session_makes_its_profile_and_a_temporary_directory_named_three_times():
+def test_a_session_makes_its_profile_and_a_temporary_directory_named_three_times(tmp_path):
     """The browser's temporary directory is the same under the three names the
     two platforms read, inside this process's own, and the rest of the given
-    environment arrives untouched."""
-    files = SessionFiles(env={"PATH": "x"})
+    environment arrives untouched when `HOME` is writable."""
+    files = SessionFiles(env={"PATH": "x", "HOME": str(tmp_path)})
     profile, tmp = pathlib.Path(files.profile), pathlib.Path(files.tmp)
     try:
         assert files.owns_profile
@@ -133,7 +133,7 @@ def test_a_session_makes_its_profile_and_a_temporary_directory_named_three_times
         assert profile.parent == here and tmp.parent == here, (
             "the session's directories belong inside this process's, where the "
             "caller's own TMP put them")
-        assert files.env == {"PATH": "x", "TMP": str(tmp), "TEMP": str(tmp),
+        assert files.env == {"PATH": "x", "HOME": str(tmp_path), "TMP": str(tmp), "TEMP": str(tmp),
                              "TMPDIR": str(tmp)}
     finally:
         files.remove()

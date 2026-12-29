@@ -535,6 +535,8 @@ class PendingReply:
         response, place = box[0]
         if "closed" in response:
             raise conn._closed_error(method)
+        if "failed" in response:
+            raise response["failed"]
         if "interrupted" in response:
             raise Interrupted(*response["interrupted"])
         if "error" in response:
@@ -595,17 +597,30 @@ class Connection(EventListeners):
 
     # ── reading ─────────────────────────────────────────────────────────────
     def _read_loop(self) -> None:
-        buffer = b""
+        buffer = bytearray()
         try:
             while not self._closed:
                 chunk = os.read(self._from_browser, 65536)
                 if not chunk:
                     break
-                buffer += chunk
-                while NUL in buffer:
-                    raw, buffer = buffer.split(NUL, 1)
-                    if raw:
+                scan_pos = len(buffer)
+                buffer.extend(chunk)
+                offset = 0
+                while True:
+                    nul = buffer.find(NUL, scan_pos)
+                    if nul < 0:
+                        break
+                    if nul > offset:
+                        with memoryview(buffer) as view:
+                            with view[offset:nul] as frame_view:
+                                raw = frame_view.tobytes()
                         self._deliver(raw)
+                    offset = nul + 1
+                    scan_pos = offset
+                if offset == len(buffer):
+                    buffer.clear()
+                elif offset:
+                    del buffer[:offset]
         except OSError as e:
             with self._lock:
                 self._error = e
@@ -789,6 +804,37 @@ class Connection(EventListeners):
                 self._pending.pop(msg_id, None)
             raise self._closed_error()
         return PendingReply(self, method, msg_id, ready, box)
+
+    def fail_session_pending(
+        self,
+        session_id: str,
+        exc: Optional[Exception] = None,
+    ) -> int:
+        """Wake and fail all in-flight pending replies belonging to `session_id`.
+
+        Called when the engine detaches a target (`Browser.detachedFromTarget`,
+        such as a click whose handler ran `window.close()`): the content
+        process is gone and cannot answer an in-flight input event, so waiting
+        for the engine's 5 s input-handled timeout only stalls before failing.
+        """
+        if not session_id:
+            return 0
+        failure = (
+            exc
+            if exc is not None
+            else TargetClosedError("Target page, context or browser has been closed")
+        )
+        with self._lock:
+            matched = [
+                (k, v) for k, v in self._pending.items() if v[2] == session_id
+            ]
+            for k, _ in matched:
+                del self._pending[k]
+        for _, (ready, box, _) in matched:
+            if not box:
+                box.append(({"failed": failure}, self.delivered))
+            ready.set()
+        return len(matched)
 
     def startup_send(self, method: str, params: Optional[dict] = None) -> Any:
         """A command that belongs to starting the browser: bounded by what is
@@ -1311,7 +1357,8 @@ def _spawn_windows(executable, argv, env):
     p = _WindowsProcess(int(pi.hProcess), int(pi.dwProcessId), stdout)
     p.in_job = in_job
     p.job = job
-    p.tree = EngineTree(p.pid, job)
+    tok = SessionToken(env.get(TOKEN_VAR, ""))
+    p.tree = EngineTree(p.pid, job, token=tok if tok else None)
     return (msvcrt.open_osfhandle(our_write, 0),
             msvcrt.open_osfhandle(our_read, os.O_RDONLY), p)
 
@@ -1320,23 +1367,30 @@ class _PosixProcess:
     """The things `launch` and `Connection.close` ask of a process, over a pid that `os.posix_spawn` gave: `pid`, `poll()`,
     `returncode`, `wait()`, `terminate()`, `kill()`, `stdout` (the surface the `Popen` used to have, and `_WindowsProcess` has)."""
 
-    def __init__(self, pid: int, stdout) -> None:
+    def __init__(self, pid: int, stdout, *, token: Optional[SessionToken] = None) -> None:
         self.pid = pid
         self.stdout = stdout
         self.returncode: Optional[int] = None
         self._lock = threading.Lock()
+        self._leader_start_key = _process_module._proc_start_key(pid)
         #: The launch's `EngineTree`: the engine is the leader of a process group of its own (`_spawn_posix`), and
         #: the tree is that group.
-        self.tree = EngineTree(pid, group=True, poll=self.poll)
+        self.tree = EngineTree(pid, group=True, poll=self.poll, token=token)
 
     def poll(self) -> Optional[int]:
         with self._lock:
             if self.returncode is None:
+                tree = getattr(self, "tree", None)
+                if tree is not None and tree._token is None:
+                    if _process_module._proc_state(self.pid) == b"Z":
+                        tree._snapshot_verified_children(allow_unreaped_zombie=True)
                 try:
                     done, status = os.waitpid(self.pid, os.WNOHANG)
                 except ChildProcessError:
-                    # waiting for children is disabled for this process (SIGCHLD ignored): the child is gone, its status is not
-                    # knowable; `Popen` says 0.
+                    # SIGCHLD=SIG_IGN makes waitpid raise ECHILD even while the child is still running.
+                    # Confirm via /proc/<pid>/stat that our leader is no longer alive before marking exited.
+                    if _process_module._proc_is_alive_with_key(self.pid, self._leader_start_key):
+                        return None
                     self.returncode = 0
                 else:
                     if done == self.pid:
@@ -1440,7 +1494,8 @@ def _spawn_posix(executable, argv, env):
         os.close(its_read)
         os.close(its_write)
         os.close(out_write)
-    return our_write, our_read, _PosixProcess(pid, os.fdopen(out_read, "rb"))
+    tok = SessionToken(env.get(TOKEN_VAR, ""))
+    return our_write, our_read, _PosixProcess(pid, os.fdopen(out_read, "rb"), token=tok if tok else None)
 
 
 #: The audit event the engine's two spawns raise before the process is

@@ -75,6 +75,7 @@ to the browser's environment, argv, prefs or pipe.
 from __future__ import annotations
 
 import hashlib
+import errno
 import ipaddress
 import logging
 import os
@@ -217,60 +218,178 @@ class _Budget:
         return self.end - _monotonic()
 
 
-def _read(sock: socket.socket, n: int, budget: _Budget) -> bytes:
-    data = b""
-    while len(data) < n:
+class _Cancelled(Exception):
+    """The caller cancelled the background UDP measurement."""
+
+
+_IN_PROGRESS_ERRNOS = frozenset({
+    errno.EINPROGRESS,
+    errno.EWOULDBLOCK,
+    errno.EALREADY,
+    10035,  # WSAEWOULDBLOCK on Windows
+    10036,  # WSAEINPROGRESS on Windows
+})
+
+
+def _connect_cancellable(
+    host: str,
+    port: int,
+    budget: _Budget,
+    cancel: Optional[threading.Event] = None,
+) -> socket.socket:
+    """Connect a TCP socket using non-blocking ``select`` slices so ``cancel`` aborts within ~50ms."""
+    if cancel is not None and cancel.is_set():
+        raise _Cancelled()
+    if budget.left() <= 0:
+        raise TimeoutError("end of the schedule")
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    last_err: Optional[OSError] = None
+    for af, socktype, proto, _canonname, sa in infos:
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        if budget.left() <= 0:
+            raise TimeoutError("end of the schedule")
+        sock = socket.socket(af, socktype, proto)
+        try:
+            sock.setblocking(False)
+            err = sock.connect_ex(sa)
+            while err in _IN_PROGRESS_ERRNOS:
+                if cancel is not None and cancel.is_set():
+                    raise _Cancelled()
+                left = budget.left()
+                if left <= 0:
+                    raise TimeoutError("end of the schedule")
+                wait = min(left, 0.05) if cancel is not None else min(left, 0.1)
+                _, writable, errored = select.select([], [sock], [sock], max(wait, 0.001))
+                if cancel is not None and cancel.is_set():
+                    raise _Cancelled()
+                if writable or errored:
+                    err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    break
+            if err == 0:
+                return sock
+            last_err = OSError(err, os.strerror(err))
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        try:
+            sock.close()
+        except OSError:
+            pass
+    raise last_err or OSError("could not connect to proxy")
+
+
+def _sendall_cancellable(
+    sock: socket.socket,
+    data: bytes,
+    budget: _Budget,
+    cancel: Optional[threading.Event] = None,
+) -> None:
+    sock.setblocking(False)
+    view = memoryview(data)
+    while view:
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
         left = budget.left()
         if left <= 0:
             raise TimeoutError("end of the schedule")
-        sock.settimeout(left)
-        chunk = sock.recv(n - len(data))
+        wait = min(left, 0.05) if cancel is not None else min(left, 0.1)
+        _, writable, _ = select.select([], [sock], [], max(wait, 0.001))
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        if not writable:
+            continue
+        try:
+            sent = sock.send(view)
+        except BlockingIOError:
+            continue
+        if sent <= 0:
+            raise ConnectionError("closed")
+        view = view[sent:]
+
+
+def _read(
+    sock: socket.socket,
+    n: int,
+    budget: _Budget,
+    cancel: Optional[threading.Event] = None,
+) -> bytes:
+    sock.setblocking(False)
+    data = bytearray()
+    while len(data) < n:
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        left = budget.left()
+        if left <= 0:
+            raise TimeoutError("end of the schedule")
+        wait = min(left, 0.05) if cancel is not None else min(left, 0.1)
+        readable, _, _ = select.select([sock], [], [], max(wait, 0.001))
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        if not readable:
+            continue
+        try:
+            chunk = sock.recv(n - len(data))
+        except BlockingIOError:
+            continue
         if not chunk:
             raise ConnectionError("closed")
-        data += chunk
-    return data
+        data.extend(chunk)
+    return bytes(data)
 
 
 class _Refused(Exception):
     """The proxy said no to UDP: a reply code other than 0, or no method it accepts."""
 
 
-def _associate(ctl: socket.socket, endpoint: ProxyEndpoint, budget: _Budget) -> Tuple[str, int]:
+def _associate(
+    ctl: socket.socket,
+    endpoint: ProxyEndpoint,
+    budget: _Budget,
+    cancel: Optional[threading.Event] = None,
+) -> Tuple[str, int]:
     """Greeting, authentication and UDP ASSOCIATE on the control connection; the relay's (address, port)."""
     user = endpoint.username.encode("utf-8")
     password = endpoint.password.encode("utf-8")
     with_credentials = bool(user or password)
-    ctl.settimeout(max(budget.left(), 0.001))
-    ctl.sendall(b"\x05\x02\x00\x02" if with_credentials else b"\x05\x01\x00")
-    version, method = _read(ctl, 2, budget)
+    _sendall_cancellable(ctl, b"\x05\x02\x00\x02" if with_credentials else b"\x05\x01\x00", budget, cancel)
+    version, method = _read(ctl, 2, budget, cancel)
     if version != 5:
         raise ValueError("not a SOCKS5 proxy")
     if method == 0x02 and with_credentials:
         if len(user) > 255 or len(password) > 255:
             raise ValueError("credentials too long for the method")
-        ctl.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
-        _, status = _read(ctl, 2, budget)
+        _sendall_cancellable(
+            ctl,
+            b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password,
+            budget,
+            cancel,
+        )
+        _, status = _read(ctl, 2, budget, cancel)
         if status != 0:
             raise _Refused()
     elif method != 0x00:
         raise _Refused()
-    ctl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
-    version, reply, _rsv, atyp = _read(ctl, 4, budget)
+    _sendall_cancellable(ctl, b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00", budget, cancel)
+    version, reply, _rsv, atyp = _read(ctl, 4, budget, cancel)
     if version != 5:
         raise ValueError("not a SOCKS5 proxy")
     if reply != 0:
         raise _Refused()
     peer = ctl.getpeername()[0]
     if atyp == 1:
-        host = socket.inet_ntoa(_read(ctl, 4, budget))
+        host = socket.inet_ntoa(_read(ctl, 4, budget, cancel))
     elif atyp == 4:
-        host = socket.inet_ntop(socket.AF_INET6, _read(ctl, 16, budget))
+        host = socket.inet_ntop(socket.AF_INET6, _read(ctl, 16, budget, cancel))
     elif atyp == 3:
-        _read(ctl, _read(ctl, 1, budget)[0], budget)   # a NAME is never resolved here
+        _read(ctl, _read(ctl, 1, budget, cancel)[0], budget, cancel)   # a NAME is never resolved here
         host = peer
     else:
         raise ValueError("unknown address type")
-    port = struct.unpack("!H", _read(ctl, 2, budget))[0]
+    port = struct.unpack("!H", _read(ctl, 2, budget, cancel))[0]
     if ipaddress.ip_address(host.split("%", 1)[0]).is_unspecified:
         host = peer          # a relay that names no address is reached where the proxy was
     return host, port
@@ -328,19 +447,41 @@ def _parse_reply(datagram: bytes, transaction_ids: Dict[bytes, Server]) -> Optio
     return xor_mapped or mapped
 
 
+def _has_matching_family(tcp_exit_ip: Optional[str], servers: Sequence[Server]) -> bool:
+    """Return True when ``tcp_exit_ip`` has an unknown IP family or shares an IP
+    version with at least one STUN server in ``servers``."""
+    raw = (tcp_exit_ip or "").strip()
+    if not raw:
+        return True
+    try:
+        exit_version = ipaddress.ip_address(raw).version
+    except ValueError:
+        return True
+    for host, _port in servers:
+        try:
+            if ipaddress.ip_address(host).version == exit_version:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: Optional[float] = None,
-                   schedule: Optional[Sequence[float]] = None) -> UdpProbe:
+                   schedule: Optional[Sequence[float]] = None,
+                   cancel: Optional[threading.Event] = None) -> UdpProbe:
     """The exchange, for a SOCKS5 endpoint. Never raises: whatever goes wrong is an outcome.
 
     It ends by an answer, a refusal, the control connection closing, or the end of the schedule (``budget`` seconds
     after it began: :data:`END`, nICEr's, unless a test gives a shorter one with its own ``schedule``)."""
+    if cancel is not None and cancel.is_set():
+        return UdpProbe("cancelled")
     schedule = SCHEDULE if schedule is None else tuple(schedule)
     clock = _Budget(END if budget is None else budget)
     ctl: Optional[socket.socket] = None
     udp: Optional[socket.socket] = None
     try:
-        ctl = socket.create_connection((endpoint.host, endpoint.port), timeout=max(clock.left(), 0.001))
-        relay = _associate(ctl, endpoint, clock)
+        ctl = _connect_cancellable(endpoint.host, endpoint.port, clock, cancel)
+        relay = _associate(ctl, endpoint, clock, cancel)
         udp = socket.socket(socket.AF_INET6 if ":" in relay[0] else socket.AF_INET, socket.SOCK_DGRAM)
         # One transaction id per server, the same across retransmissions (ICE's rule).
         transaction_ids: Dict[bytes, Server] = {os.urandom(12): server for server in servers}
@@ -350,6 +491,8 @@ def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: O
                             + _BINDING_REQUEST + transaction_id)
         sent = 0
         while True:
+            if cancel is not None and cancel.is_set():
+                return UdpProbe("cancelled")
             elapsed = _monotonic() - clock.start
             left = clock.left()
             if left <= 0:
@@ -363,7 +506,10 @@ def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: O
                 sent = due
                 continue
             wake = min(left, (schedule[sent] - elapsed) if sent < len(schedule) else left)
-            ready, _, _ = select.select([udp, ctl], [], [], max(wake, 0.001))
+            slice_wait = min(wake, 0.05) if cancel is not None else wake
+            ready, _, _ = select.select([udp, ctl], [], [], max(slice_wait, 0.001))
+            if cancel is not None and cancel.is_set():
+                return UdpProbe("cancelled")
             if udp in ready:
                 try:
                     datagram, _source = udp.recvfrom(65535)
@@ -383,6 +529,8 @@ def probe_udp_exit(endpoint: ProxyEndpoint, servers: Sequence[Server], budget: O
                     pass
                 except OSError:
                     return UdpProbe("closed")
+    except _Cancelled:
+        return UdpProbe("cancelled")
     except _Refused:
         return UdpProbe("refused")
     except TimeoutError:
@@ -479,6 +627,9 @@ def measure_udp_exit(proxy: Optional[Dict[str, Any]], tcp_exit_ip: Optional[str]
     endpoint = _endpoint_to_measure(proxy)
     if endpoint is None:
         return None
+    if tcp_exit_ip is not None and not _has_matching_family(tcp_exit_ip, servers):
+        log.debug("the UDP exit through the proxy: %s (no STUN server matches TCP exit IP family)", NO)
+        return NO
     probe = probe_udp_exit(endpoint, servers, budget, schedule)
     verdict = judge(probe, tcp_exit_ip)
     log.debug("the UDP exit through the proxy: %s", verdict)
@@ -492,15 +643,20 @@ class PendingMeasurement:
     def __init__(self, endpoint: ProxyEndpoint, servers: Sequence[Server], budget: Optional[float] = None,
                  schedule: Optional[Sequence[float]] = None) -> None:
         self._lock = threading.Lock()
+        self._servers: Tuple[Server, ...] = tuple(servers)
+        self._cancel = threading.Event()
         self._probe: Optional[UdpProbe] = None
         self._verdicts: List[Tuple[UdpVerdict, Optional[str]]] = []
-        self._thread = threading.Thread(target=self._run, args=(endpoint, tuple(servers), budget, schedule),
+        self._thread = threading.Thread(target=self._run, args=(endpoint, self._servers, budget, schedule),
                                         name="invisible-udp-exit", daemon=True)
         self._thread.start()
 
     def _run(self, endpoint, servers, budget, schedule) -> None:
         try:
-            probe = probe_udp_exit(endpoint, servers, budget, schedule)
+            try:
+                probe = probe_udp_exit(endpoint, servers, budget, schedule, cancel=self._cancel)
+            except TypeError:
+                probe = probe_udp_exit(endpoint, servers, budget, schedule)
         except BaseException:  # noqa: BLE001 - a verdict that never ends would hold a launch for good
             probe = UdpProbe("error")
         with self._lock:
@@ -515,9 +671,24 @@ class PendingMeasurement:
         log.debug("the UDP exit through the proxy: %s", final)
         verdict.finish(final)
 
+    def cancel(self, join_timeout: float = 0.5) -> None:
+        """Signal the background UDP probe to stop and optionally join its thread."""
+        self._cancel.set()
+        if (
+            join_timeout is not None
+            and join_timeout > 0
+            and self._thread is not threading.current_thread()
+        ):
+            self._thread.join(timeout=join_timeout)
+
     def verdict_for(self, tcp_exit_ip: Optional[str]) -> UdpVerdict:
         """The verdict for a proxy whose TCP exit is ``tcp_exit_ip`` (None: not known). Never waits."""
         verdict = UdpVerdict()
+        if tcp_exit_ip is not None and not _has_matching_family(tcp_exit_ip, self._servers):
+            self.cancel(join_timeout=0.5)
+            log.debug("the UDP exit through the proxy: %s (early exit: no STUN server matches TCP exit IP family)", NO)
+            verdict.finish(NO)
+            return verdict
         with self._lock:
             probe = self._probe
             if probe is None:
@@ -559,7 +730,17 @@ def _measured(proxy: Optional[Dict[str, Any]],
         exit_ip = _geo.discover_egress_ip(proxy)
     except Exception:  # noqa: BLE001 - without the TCP exit nothing can be compared: unmeasured
         exit_ip = None
-    return pending.result(exit_ip), exit_ip is not None
+    except BaseException:
+        if pending is not None:
+            pending.cancel(join_timeout=0.5)
+        raise
+    if exit_ip is None:
+        verdict = pending.verdict_for(None)
+        if verdict.wait(0.25) is None:
+            pending.cancel(join_timeout=0.5)
+            verdict.finish(UNMEASURED)
+        return verdict.value or UNMEASURED, False
+    return pending.result(exit_ip), True
 
 
 def measure_proxy_udp(proxy: Optional[Dict[str, Any]],
@@ -631,7 +812,13 @@ class UdpExitCache:
         return "UdpExitCache(%d endpoints)" % len(self._values)
 
 
-def _command(proxy: Dict[str, Any], udp: Any) -> Optional[Dict[str, Any]]:
+def _command(
+    proxy: Dict[str, Any],
+    udp: Any,
+    *,
+    connect_by_name: Optional[bool] = None,
+    port80_connect: Optional[bool] = None,
+) -> Optional[Dict[str, Any]]:
     """The engine command of ``proxy`` with ``udp`` as the measurement says. ``parse_proxy`` is the ONE reader of
     what the caller wrote and it never reads a ``udp`` key: the field comes from here and from nowhere else."""
     endpoint = parse_proxy(proxy)
@@ -639,11 +826,17 @@ def _command(proxy: Dict[str, Any], udp: Any) -> Optional[Dict[str, Any]]:
         return None
     if endpoint.type == "socks":
         endpoint = endpoint._replace(udp=udp)
+    if connect_by_name is not None:
+        endpoint = endpoint._replace(connect_by_name=bool(connect_by_name))
+    if port80_connect is not None:
+        endpoint = endpoint._replace(port80_connect=bool(port80_connect))
     return endpoint.as_engine_command()
 
 
 def context_proxy_command(proxy: Dict[str, Any], udp_stun_servers: Optional[Sequence[Any]] = None,
-                          cache: Optional[UdpExitCache] = None) -> Optional[Dict[str, Any]]:
+                          cache: Optional[UdpExitCache] = None, *,
+                          connect_by_name: Optional[bool] = None,
+                          port80_connect: Optional[bool] = None) -> Optional[Dict[str, Any]]:
     """The params of ``Browser.setContextProxy`` (without the context id) for ``proxy``: the proxy as
     ``parse_proxy(...).as_engine_command()`` renders it, and for a SOCKS5 one the FINAL ``udp`` (``unmeasured`` when the
     measurement could not run). It waits for the exchange to end, so the command is never sent before its verdict; with
@@ -651,16 +844,18 @@ def context_proxy_command(proxy: Dict[str, Any], udp_stun_servers: Optional[Sequ
     the caller wrote under ``udp`` is not read. ValueError for a proxy that cannot be read."""
     endpoint = parse_proxy(proxy)
     if endpoint is None or endpoint.type != "socks":
-        return _command(proxy, None)
+        return _command(proxy, None, connect_by_name=connect_by_name, port80_connect=port80_connect)
     if cache is not None:
         value = cache.final_for(proxy, udp_stun_servers)
     else:
         value = measure_proxy_udp(proxy, udp_stun_servers)
-    return _command(proxy, value or UNMEASURED)
+    return _command(proxy, value or UNMEASURED, connect_by_name=connect_by_name, port80_connect=port80_connect)
 
 
 def launch_proxy_command(proxy: Dict[str, Any], *,
-                         udp_exit: Union[str, UdpVerdict, None] = None) -> Optional[Dict[str, Any]]:
+                         udp_exit: Union[str, UdpVerdict, None] = None,
+                         connect_by_name: Optional[bool] = None,
+                         port80_connect: Optional[bool] = None) -> Optional[Dict[str, Any]]:
     """The params of ``Browser.setBrowserProxy`` for ``proxy``, WITHOUT touching the network.
 
     The measurement belongs to the launch's geo step (``prepare_session_geo``, beside the TCP discovery, which waits for
@@ -671,7 +866,7 @@ def launch_proxy_command(proxy: Dict[str, Any], *,
     measurement. Whatever the caller wrote under ``udp`` is not read."""
     endpoint = parse_proxy(proxy)
     if endpoint is None or endpoint.type != "socks":
-        return _command(proxy, None)
+        return _command(proxy, None, connect_by_name=connect_by_name, port80_connect=port80_connect)
     if isinstance(udp_exit, UdpVerdict):
         if not udp_exit.final:
             raise ValueError(
@@ -686,4 +881,4 @@ def launch_proxy_command(proxy: Dict[str, Any], *,
             "launch: udp_exit=%r is not a verdict. The proxy's UDP exit is declared as one of %s, measured by "
             "prepare_session_geo (SessionGeo.udp_exit); pass that or nothing. Rule: the proxy is declared with a "
             "final UDP verdict." % (udp_exit, ", ".join(VALUES)))
-    return _command(proxy, udp_exit or UNMEASURED)
+    return _command(proxy, udp_exit or UNMEASURED, connect_by_name=connect_by_name, port80_connect=port80_connect)

@@ -369,7 +369,13 @@ def _country_build(country: str, egress_ip: str) -> str:
     shares = _COUNTRY_FIREFOX_BUILDS.get(country)
     if not shares:
         return DEFAULT_LOCALE
-    ip = ipaddress.ip_address(egress_ip.strip()).compressed
+    raw_ip = (egress_ip or "").strip()
+    if not raw_ip:
+        return shares[0][0]
+    try:
+        ip = ipaddress.ip_address(raw_ip).compressed
+    except ValueError:
+        return shares[0][0]
     digest = int.from_bytes(hashlib.sha256(ip.encode("ascii")).digest()[:8], "big")
     point = digest / 2 ** 64 * exact_sum(weight for _, weight in shares)
     for build, weight in shares:
@@ -486,7 +492,8 @@ def _from_country(country: str, egress_ip: str) -> SessionLocale:
 
 def _decide(requested: Optional[str], *, egress_ip: Optional[str],
             proxy: Optional[Dict[str, str]], may_discover: bool,
-            discovery_failure: Optional[BaseException] = None) -> SessionLocale:
+            discovery_failure: Optional[BaseException] = None,
+            timezone: Optional[str] = None) -> SessionLocale:
     """The decision, with the one switch only :func:`prepare_session_geo` needs.
 
     ``may_discover=False`` is for a caller that has ALREADY tried to discover
@@ -500,7 +507,7 @@ def _decide(requested: Optional[str], *, egress_ip: Optional[str],
 
     egress = _egress_country(
         egress_ip, proxy, may_discover=may_discover,
-        discovery_failure=discovery_failure)
+        discovery_failure=discovery_failure, timezone=timezone)
     return _from_country(egress.country, egress.ip) if egress else _from_tag(DEFAULT_LOCALE)
 
 
@@ -509,6 +516,7 @@ def decide_session_locale(
     *,
     egress_ip: Optional[str] = None,
     proxy: Optional[Dict[str, str]] = None,
+    timezone: Optional[str] = None,
 ) -> SessionLocale:
     """Decide the session language: the ONE place it is decided.
 
@@ -533,4 +541,4 @@ def decide_session_locale(
     browser context asks for - goes through :meth:`SessionLocale.of`, which
     refuses "auto" instead of discovering the host's address.
     """
-    return _decide(requested, egress_ip=egress_ip, proxy=proxy, may_discover=True)
+    return _decide(requested, egress_ip=egress_ip, proxy=proxy, may_discover=True, timezone=timezone)
