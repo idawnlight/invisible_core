@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -118,9 +119,10 @@ def test_verify_chromium_engine_refuses_non_executable_or_missing(tmp_path: Path
     )
     with pytest.raises(EngineMismatch, match="does not exist"):
         verify_chromium_engine(tmp_path / "missing-chrome", seal, sys_key="linux-x86_64")
-    chrome.chmod(0o644)
-    with pytest.raises(EngineMismatch, match="not executable"):
-        verify_chromium_engine(chrome, seal, sys_key="linux-x86_64")
+    if os.name != "nt":
+        chrome.chmod(0o644)
+        with pytest.raises(EngineMismatch, match="not executable"):
+            verify_chromium_engine(chrome, seal, sys_key="linux-x86_64")
 
 
 def test_schema2_requires_binary_sha256() -> None:

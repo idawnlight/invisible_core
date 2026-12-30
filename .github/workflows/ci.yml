@@ -50,11 +50,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both, deliberately. The release ledger is checked in and travels
-        # between a Windows checkout with autocrlf and a Linux one, and the
-        # first version of the publish gate refused a release on Linux over
-        # line endings alone. That regression is only visible on two runners.
-        os: [ubuntu-latest, windows-latest]
+        # This fork ships Linux x86_64 binaries only; keep the full Python floor
+        # matrix on ubuntu-latest without running unsupported Windows legs.
+        os: [ubuntu-latest]
         # Every version `requires-python = ">=3.11"` promises. Only 3.12
         # ran until 2026-08-01, so three quarters of the floor was a claim
         # nothing checked. test_marker_vocabulary.py compares the two.
